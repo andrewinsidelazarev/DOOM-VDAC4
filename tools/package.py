@@ -18,12 +18,12 @@ def main():
     (out/'DOOM.SPG').unlink(missing_ok=True)
     subprocess.run([tool,'-b',str(ini),str(out/'_DOOM.SPG'),'-c','0'],cwd=ROOT,check=True)
     (out/'README.TXT').write_text(
-        'DOOM VDAC4 1.1\n'
+        'DOOM VDAC4 1.4.5\n'
         'https://github.com/andrewinsidelazarev/DOOM-VDAC4\n'
         '\n'
         'УСТАНОВКА\n'
         '_DOOM.SPG и DOOM.ELF положить в одну папку на SD-карте Evo (FAT32),\n'
-        'туда же — свой WAD: DOOM1.WAD (shareware), DOOM.WAD или DOOM2.WAD.\n'
+        'туда же — WAD игры: DOOM1.WAD (shareware), DOOM.WAD или DOOM2.WAD.\n'
         'Запустить _DOOM.SPG. Папку игры загрузчик находит сам и запоминает\n'
         'в ESP. В корень карты ничего класть не нужно.\n'
         '_DOOM.SPG и DOOM.ELF обновлять вместе, из одного выпуска.\n'
@@ -32,6 +32,19 @@ def main():
         'Если в папке несколько WAD, на экране загрузки появится меню:\n'
         '1, 2, 3 — сразу эта игра; стрелки или W/S — выбор; Enter или\n'
         'пробел — запуск. Джойстик Kempston: вверх/вниз — выбор, огонь — запуск.\n'
+        '\n'
+        'КЭШ WAD НА USB OTG (ESP VDAC4 от 0.1.193, ABI 1.23)\n'
+        'Подключите флешку к USB-C модуля ESP32 до запуска. До выбора игры\n'
+        'загрузчик проверит копии всех WAD в /SYSTEM/CACHE/DOOM/. Если нужны\n'
+        'файлы, появится их список и вопрос Install WAD to Flash drive cache? (Y/N)\n'
+        'Y — скопировать все перечисленные WAD с SD на USB. N или Esc —\n'
+        'пропустить установку. Подходящие копии используются автоматически.\n'
+        'Можно заранее скопировать WAD с ПК с тем же именем. Игра сверяет\n'
+        'размер и три участка по 512 байт. При замене WAD обновите и копию.\n'
+        'Оставьте исходный WAD рядом с DOOM.ELF на SD. Если флешки нет,\n'
+        'кэш недоступен или чтение с USB прервалось, игра продолжит с SD.\n'
+        'Настройки (DEFAULT.CFG, DOOM.CFG) при подключённой флешке хранятся там\n'
+        'же, без неё — в папке игры на SD. Сохранения игры — всегда на SD.\n'
         '\n'
         'УПРАВЛЕНИЕ (клавиатура PS/2)\n'
         'Стрелки, W/A/S/D — ход и поворот     Q/E, запятая/точка — шаг вбок\n'
@@ -56,7 +69,7 @@ def main():
         'НУЖНО\n'
         'ZX Evolution TS-Conf, SD-карта в SD-ZC, клавиатура PS/2.\n'
         'VDAC4: ESP32-S3 N8R8 с прошивкой 0.1.83 или новее, Tang Nano 20K\n'
-        'с ядром FT812 в Slot1. WAD в пакет не входит.\n'
+        'с ядром FT812 в Slot1.\n'
         '\n'
         'Движок — GPL-2.0-or-later (COPYING.TXT), прочие лицензии — LICENSES.TXT.\n',encoding='utf-8')
     manifest={p.name:{'bytes':p.stat().st_size,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in sorted(out.glob('*')) if p.suffix in ('.SPG','.ELF')}
@@ -65,7 +78,7 @@ def main():
     (out/'LICENSES.TXT').write_text('FAT32 Driver ZX Evolution\n'+(ROOT/'third_party/fat32/LICENSE').read_text()+
         '\nVDAC4 ABI and SPI transport\n'+(ROOT/'licenses/VDAC4-MIT.txt').read_text()+
         '\nR-Type VDAC2+ FAT directory search\n'+(ROOT/'licenses/R-Type-MIT.txt').read_text(),encoding='utf-8')
-    with zipfile.ZipFile(ROOT/'dist'/'DOOM-VDAC4-1.1.zip','w',compression=zipfile.ZIP_DEFLATED) as z:
+    with zipfile.ZipFile(ROOT/'dist'/'DOOM-VDAC4-1.4.5.zip','w',compression=zipfile.ZIP_DEFLATED) as z:
         for p in sorted(out.iterdir()):
             if p.is_file():z.write(p,'DOOM/'+p.name)
 if __name__=='__main__':main()

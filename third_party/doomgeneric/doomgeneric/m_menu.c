@@ -506,12 +506,21 @@ void M_ReadSaveStrings(void)
     FILE   *handle;
     int     i;
     char    name[256];
+#ifdef VDAC4
+    int     started = I_GetTimeMS();
+#endif
 
     for (i = 0;i < load_end;i++)
     {
         M_StringCopy(name, P_SaveGameFile(i), sizeof(name));
 
+#ifdef VDAC4
+        // VDAC4: "rh" — только начало файла (vd_fopen, main/compat.c): нужны 24 байта
+        // названия, а файл лежит на карте Evo и целиком читается доли секунды каждый.
+        handle = fopen(name, "rh");
+#else
 	handle = fopen(name, "rb");
+#endif
         if (handle == NULL)
         {
             M_StringCopy(savegamestrings[i], EMPTYSTRING, SAVESTRINGSIZE);
@@ -522,6 +531,9 @@ void M_ReadSaveStrings(void)
 	fclose(handle);
 	LoadMenu[i].status = 1;
     }
+#ifdef VDAC4
+    printf("doom: list of saved games read in %d ms\n", I_GetTimeMS() - started);
+#endif
 }
 
 

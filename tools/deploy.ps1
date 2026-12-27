@@ -1,7 +1,7 @@
 param(
     [switch]$LauncherOnly,
     [switch]$ElfOnly,
-    [string]$Target='\\192.168.1.113\1\Games\VDAC4\DOOM VDAC4'
+    [string]$Target='\\ZX-Evo\1\Games\VDAC4\DOOM VDAC4'
 )
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot

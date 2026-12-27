@@ -188,8 +188,8 @@ Commit:
         ld hl,FT_AT_COMMIT
         call FtProgress
 Uploaded:
-        ; IWAD в каталоге игры: один — он, несколько — меню выбора на экране загрузки (wadmenu.asm)
-        call ChooseWad
+        ; Сначала собрать список IWAD, один раз предложить установку, затем выбрать игру.
+        call ListWads
         jr nz,.wad
         ld hl,MsgMissingWad
         ld (BootMessage),hl
@@ -198,8 +198,6 @@ Uploaded:
 .wad:
         ld a,10
         call BootMark
-        ; картинка — до конца распакована, метка для DOOM.ELF: он ведёт ту же полосу дальше
-        call FtHandover
         ; M_SEL must be asserted before the ESP requests Tang multiboot.
         ld bc,#00AF
         ld a,4
@@ -227,6 +225,11 @@ Uploaded:
         ld (AppStarted),a
         ld a,11
         call BootMark
+        ; До 70 видеовыходом управляет SPG, ELF обслуживает только кэш.
+        call WadCache
+        call ChooseWad
+        jp z,FileFindError
+        call FtHandover
         ld hl,WadConfig
         ld bc,(ConfigLength)
         ld a,#70
@@ -240,6 +243,7 @@ Uploaded:
         jp nz,Fail
         ld a,12
         call BootMark
+        call FhStart                    ; место для сохранений ищется в фоне (freehint.asm)
 Run:
         call Proto_Poll
         jr nc,.keys
@@ -254,10 +258,20 @@ Run:
         jp z,AppFailed
         cp 3
         jp z,Stop
+        cp 2                            ; игра загрузилась: искать место на карте реже
+        jr nz,.keys
+        ld a,FH_PLAYING
+        ld (FhMask),a
 .keys:
         ld hl,KeyDivider
         dec (hl)
-        jr nz,Run
+        ld a,(hl)
+        jr z,.send
+        ld hl,FhMask
+        and (hl)
+        call z,FhStep
+        jp Run
+.send:
         call SendKeys
         jp Run
 
@@ -361,6 +375,8 @@ Ps2Open:
         ret
 
 ; E4 [sequence u16, offset u32, length u16] -> 71 [sequence,count,data].
+; Кусок WAD для DOOM.ELF. Длина — до RAW_MAX: порцией DMA (wadfast.asm), а где порции не идут
+; (старая прошивка, старый DOOM.ELF) — кадром до 1016 байт, как раньше.
 ServeRead:
         ld hl,(ProtoRxLen)
         ld de,8
@@ -369,6 +385,7 @@ ServeRead:
         jp nz,Fail
         ld hl,(ProtoBuf)
         ld (PutBuf),hl
+        ld (RawSeq),hl
         ld hl,(ProtoBuf+2)
         ld (Fx+4),hl
         ld hl,(ProtoBuf+4)
@@ -376,12 +393,10 @@ ServeRead:
         ld hl,(ProtoBuf+6)
         ld (Fx+10),hl
         ld (Chunk),hl
-        ld de,1017
+        ld de,RAW_MAX+1
         or a
         sbc hl,de
         jp nc,Fail
-        ld hl,PutBuf+4
-        ld (Fx+8),hl
         ; Keep the WAD selected between reads: FIND revalidates its entire
         ; FAT chain. Save/config operations invalidate this flag in ServeFile.
         ld a,(WadSelected)
@@ -396,6 +411,41 @@ ServeRead:
         ld a,1
         ld (WadSelected),a
 .read:
+        ld hl,(Chunk)
+        ld a,h
+        or l
+        jr z,.frame                     ; пустой кусок порцией не уходит (прошивка не берёт длину 0)
+        call RawProbe
+        cp 1
+        jr nz,.frame
+        ; Порцией: секторы карты — прямо в буфер порции, оттуда их забирает DMA. По карте
+        ; секторов так читается только кусок с границы сектора (DOOM.ELF длинные куски так и
+        ; просит); кусок не с границы уходит кадром.
+        ld a,(FastEnabled)
+        or a
+        jr z,.portion                   ; через драйвер (FILEX) — с любого места
+        ld a,(Fx+4)
+        or a
+        jr nz,.frame
+        ld a,(Fx+5)
+        rra
+        jr c,.frame
+.portion:
+        call RawRead
+        jr nz,.bad
+        call RawSend
+        jr nc,.sent
+        ld a,2                          ; порцию не взяли: этот кусок и все дальше — кадрами
+        ld (RawMode),a
+.frame:
+        ld hl,(Chunk)
+        ld de,1017
+        or a
+        sbc hl,de
+        jr nc,.bad                      ; в кадр столько не войдёт: ответ «0 байт»,
+                                        ; DOOM.ELF перейдёт на куски по 1016
+        ld hl,PutBuf+4
+        ld (Fx+8),hl
         call ReadAt
         jr z,.ok
 .bad:
@@ -414,6 +464,7 @@ ServeRead:
         ld hl,PutBuf
         ld a,#71
         call Proto_Send
+.sent:
         xor a
         ret
 
@@ -431,6 +482,8 @@ ReadAt:
         ret
 
 FindWad:
+        xor a
+        ld (WadSelected),a              ; таблица FastOpen принадлежит прежнему файлу
         push hl
         call FAT32_FIND
         pop bc
@@ -518,6 +571,8 @@ Query: db 0
         ds 8
         db "DOOM.ELF",0
 QueryEnd:
+CacheTag: db "W"
+CacheOp: db "?"
 WadConfig: ds 17
 ConfigLength: dw 0
 ElfSize: dd 0
@@ -534,13 +589,19 @@ Ps2Ready: db 0                         ; очередь PS/2 AVR включен�
 KeyBuf: ds 4+PS2_DRAIN
 Fx: db 32,1,1,0
         ds 28
-PutBuf: ds 1020
+; Буфер кадра к ESP (до 1020 байт): в странице #20 окна #C000, сразу за картой секторов файла
+; (fastread.asm, до #FBFF). Раньше стоял здесь, в странице кода: ей стало тесно (предел — #BB00,
+; выше — стек).
+PutBuf equ #FC00
         INCLUDE "directory.asm"
         INCLUDE "pathcfg.asm"
         INCLUDE "fastread.asm"
         INCLUDE "files.asm"
         INCLUDE "diagnostic.asm"
         INCLUDE "wadmenu.asm"
+        INCLUDE "wadcache.asm"
+        INCLUDE "wadfast.asm"
+        INCLUDE "freehint.asm"
         INCLUDE "ftscreen.asm"
         INCLUDE "zifi_link.asm"
         INCLUDE "proto.asm"

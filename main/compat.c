@@ -3,11 +3,16 @@
 #include "compat.h"
 #include <limits.h>
 #include "vd_loader.h"
+#include "vd_wadcache.h"
 typedef struct { char name[96]; uint8_t *data; size_t size, capacity; } node_t;
 /* err — запись в память не удалась (нет места), такой файл на SD не идёт */
 typedef struct { node_t *node; size_t pos; int write, wad, err; } file_t;
 static node_t nodes[12];
 static file_t files[8];
+/* Настройки при флешке: движок пишет их в TEMP.CFG и переименовывает (m_config.c). TEMP.CFG тогда
+ * остаётся в памяти до переименования, а на флешку файл ложится сразу под своим именем. */
+static struct { uint8_t *data; size_t size; } temp_cfg;
+static int is_cfg(const char *flat) { size_t n=strlen(flat); return n>4 && !strcmp(flat+n-4,".CFG"); }
 int vd_errno;
 int vd_toupper(int c) { return c>='a' && c<='z'?c-32:c; }
 int vd_tolower(int c) { return c>='A' && c<='Z'?c+32:c; }
@@ -46,6 +51,27 @@ static int flat_name(const char *path,char out[13]) {
     }
     return 0;
 }
+/* Кусок файла с карты Evo — любой длины. По 7680 байт порциями DMA, если загрузчик и прошивка их умеют
+ * (vd_sd_fast: порция WAD уже приходила), иначе кадрами по 960 байт. 15 секторов, а не 16: вместе с
+ * пятью байтами заголовка порция укладывается в 8 КБ — больше Unreal NG в команду приложения не
+ * передаёт. Загрузчик до 1.4.5 на длинный кусок отвечает 0x10 — дальше по 960. Испорченная порция
+ * просится заново, после трёх подряд — тоже по 960. 0 — прочитано. */
+static int card_read(const char *name,uint8_t *data,uint32_t size) {
+    static unsigned block=7680;
+    unsigned repeats=0;
+    for(uint32_t at=0;at<size;) {
+        unsigned n=size-at,limit=vd_sd_fast()?block:960; if(n>limit)n=limit;
+        int result=vd_fs_call(1,name,NULL,at,data+at,n,NULL);
+        if(result==0x7E && ++repeats<3) continue;          /* FS_BAD_SUM (app.c) */
+        if((result==0x10 || result==0x7E) && n>960) { block=960; repeats=0; continue; }
+        if(result) return result;
+        at+=n;repeats=0;
+    }
+    return 0;
+}
+/* Режим "rh" — только начало файла, до 960 байт: список сохранений в меню показывает лишь название,
+ * первые 24 байта (m_menu.c). Раньше ради него с карты читались все сохранения целиком — меню Load и
+ * Save открывалось ~2 с. */
 FILE *vd_fopen(const char *name, const char *mode) {
     file_t *f=NULL; node_t *node=NULL; int writing=mode[0]=='w';
     for(unsigned i=0;i<8;i++) if(!files[i].node && !files[i].wad) { f=&files[i]; break; }
@@ -54,37 +80,68 @@ FILE *vd_fopen(const char *name, const char *mode) {
     char flat[13];
     if(flat_name(name,flat)) { vd_errno=ENOENT; return NULL; }
     uint32_t size=0;
-    if(!writing && vd_fs_call(0,flat,NULL,0,NULL,0,&size)) { vd_errno=ENOENT; return NULL; }
+    uint8_t *text=NULL;
+    /* настройки: сначала с флешки, нет там — с карты Evo */
+    if(!writing && is_cfg(flat) && vd_usb_load(flat,&text,&size))vd_core->log("doom: %s from USB",flat);
+    else if(!writing && vd_fs_call(0,flat,NULL,0,NULL,0,&size)) { vd_errno=ENOENT; return NULL; }
     if(size>256*1024) return NULL;
+    int whole=mode[0]!='r' || mode[1]!='h';
+    if(!whole && size>960)size=960;
     for(unsigned i=0;i<12;i++) if(!nodes[i].name[0]) {
         node=&nodes[i]; strcpy(node->name,flat); break;
     }
-    if(!node) return NULL;
+    if(!node) { vd_free(text); return NULL; }
+    if(text) {
+        node->data=text; node->capacity=node->size=size;
+        *f=(file_t){.node=node}; return (FILE*)f;
+    }
     if(!writing && size) {
         node->data=vd_malloc(size);
         if(!node->data) { memset(node,0,sizeof(*node)); return NULL; }
         node->capacity=node->size=size;
-        for(uint32_t at=0;at<size;) {
-            unsigned n=size-at; if(n>960)n=960;
-            if(vd_fs_call(1,flat,NULL,at,node->data+at,n,NULL)) {
-                vd_free(node->data); memset(node,0,sizeof(*node)); vd_errno=EIO; return NULL;
-            }
-            at+=n;
+        uint32_t started=vd_core->millis();
+        int result=card_read(flat,node->data,size);
+        if(result) {
+            vd_core->log("doom: %s not read (status %d)",flat,result);
+            vd_free(node->data); memset(node,0,sizeof(*node)); vd_errno=EIO; return NULL;
         }
+        if(whole)vd_core->log("doom: %s: %u bytes from Evo SD in %u ms",flat,(unsigned)size,(unsigned)(vd_core->millis()-started));
     }
     *f=(file_t){.node=node,.write=writing}; return (FILE*)f;
+}
+/* Файл целиком — на карту Evo: создать, записать кусками, сбросить на носитель. 0 — записан.
+ * Кусок — до 16 КБ: загрузчик собирает его в своей памяти и пишет на карту за один раз. Загрузчик до
+ * 1.4.4 больше 960 байт не берёт и отвечает 0x10, не тронув файл, — тогда дальше кусками по 960. */
+extern uint32_t vd_fs_pull_ms;
+static int card_write(const char *name,uint8_t *data,size_t size) {
+    static unsigned block=16384;
+    uint32_t started=vd_core->millis(),pull=0;
+    int result=vd_fs_call(2,name,NULL,0,NULL,0,NULL);
+    for(uint32_t at=0;!result && at<size;) {
+        unsigned n=size-at; if(n>block)n=block;
+        result=vd_fs_call(3,name,NULL,at,data+at,n,NULL);
+        pull+=vd_fs_pull_ms;
+        if(result==0x10 && n>960) { block=960; result=0; continue; }
+        at+=n;
+    }
+    if(!result) result=vd_fs_call(6,name,NULL,0,NULL,0,NULL);
+    if(result) vd_core->log("doom: %s not written (status %d)",name,result);
+    else vd_core->log("doom: %s: %u bytes to Evo SD in %u ms (transfer %u ms)",name,(unsigned)size,
+        (unsigned)(vd_core->millis()-started),(unsigned)pull);
+    return result;
 }
 int vd_fclose(FILE *stream) {
     if((uintptr_t)stream<=1) return 0;
     file_t *f=(file_t*)stream; node_t *node=f->node; int result=0;
     if(node && f->write) {
-        result=f->err?-1:vd_fs_call(2,node->name,NULL,0,NULL,0,NULL);
-        for(uint32_t at=0;!result && at<node->size;) {
-            unsigned n=node->size-at; if(n>960)n=960;
-            result=vd_fs_call(3,node->name,NULL,at,node->data+at,n,NULL); at+=n;
-        }
-        if(!result) result=vd_fs_call(6,node->name,NULL,0,NULL,0,NULL);
-        if(result) vd_core->log("doom: %s not written (status %d)",node->name,result);
+        if(f->err) {
+            result=-1;
+            vd_core->log("doom: %s not written (no memory)",node->name);
+        } else if(node->size && !strcmp(node->name,"TEMP.CFG") && vd_usb_settings()) {
+            vd_free(temp_cfg.data);                 /* прошлый TEMP.CFG так и не переименовали */
+            temp_cfg.data=node->data;temp_cfg.size=node->size;
+            node->data=NULL;                        /* до vd_rename */
+        } else result=card_write(node->name,node->data,node->size);
     }
     if(node) { vd_free(node->data); memset(node,0,sizeof(*node)); }
     memset(f,0,sizeof(*f)); return result?EOF:0;
@@ -170,7 +227,19 @@ int vd_remove(const char *name) {
 }
 int vd_rename(const char *from,const char *to) {
     char a[13],b[13];if(flat_name(from,a)||flat_name(to,b))return -1;
-    int result=vd_fs_call(4,a,b,0,NULL,0,NULL);
+    int result=0;
+    if(temp_cfg.data && !strcmp(a,"TEMP.CFG")) {
+        /* Настройки ждут в памяти: на флешку — сразу под своим именем. Флешка не приняла — на карту
+         * Evo прежним путём, и только после этого прежний файл с флешки долой: откажет и карта —
+         * старые настройки останутся на флешке. */
+        uint8_t *data=temp_cfg.data; size_t size=temp_cfg.size;
+        temp_cfg.data=NULL;temp_cfg.size=0;
+        if(vd_usb_store(b,data,size)) { vd_free(data); return 0; }
+        result=card_write(a,data,size);
+        vd_free(data);
+        if(!result)result=vd_fs_call(4,a,b,0,NULL,0,NULL);
+        if(!result)vd_usb_forget(b);
+    } else result=vd_fs_call(4,a,b,0,NULL,0,NULL);
     if(result) vd_core->log("doom: %s -> %s not replaced (status %d)",a,b,result);
     return result?-1:0;
 }

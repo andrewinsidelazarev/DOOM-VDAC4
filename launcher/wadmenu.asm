@@ -9,8 +9,8 @@
 
 WAD_ITEMS       equ 3
 
-; Выход: NZ — WadConfig/WadFind заполнены выбранным IWAD (FindWad); Z — IWAD нет.
-ChooseWad:
+; Выход: A — количество найденных IWAD, Z — нет ни одного.
+ListWads:
         xor a
         ld (MenuCount),a
         ld (MenuProbe),a
@@ -42,17 +42,20 @@ ChooseWad:
         jr c,.probe
         ld a,(MenuCount)
         or a
-        ret z                           ; IWAD нет
+        ret
+
+ChooseWad:
+        ld a,(MenuCount)
         cp 2
         jr c,.first                     ; один — без меню
         ld a,(FtOk)
         or a
         jr z,.first                     ; экрана FT812 нет — меню не видно
         call WadMenu
-        jr .take
+        jr SelectWad
 .first:
         xor a
-.take:                                  ; A — пункт меню
+SelectWad:                              ; A — пункт меню
         ld e,a
         ld d,0
         ld hl,MenuList

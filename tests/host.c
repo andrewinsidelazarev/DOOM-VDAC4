@@ -1,7 +1,8 @@
 /* Run the actual ELF app sources and engine against a mock VDAC4 ABI.
- * Physical QSPI/I2S are replaced; WAD reads use the exact 70/71/E4 protocol. */
+ * Physical QSPI/I2S are replaced. WADs are served by Evo or the USB cache. */
 #define boolean win_boolean
 #include <windows.h>
+#include <io.h>
 #undef boolean
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +41,129 @@ static unsigned defer_gpu,poll_count;
 static int fail_ft;
 static uint8_t reported_status[6+VD_ERROR_MAX+1];
 static unsigned reported_length;
+static uint8_t usb_status[2];
+static const char *usb_mode;
+static unsigned usb_reads,usb_writes,usb_commits,usb_aborts;
+static FILE *usb_file;
+static int usb_writing;
+static char usb_path[96],usb_tmp[100];
+static const char *selected_wad="DOOM1.WAD";
+/* Порции DMA (launcher/wadfast.asm): DOOM.ELF разрешил их вызовом link_media — тогда модель
+ * загрузчика отдаёт кусок с границы сектора порцией до 8192 байт [номер][длина+0x8000][XOR][данные].
+ * VD_TEST_FRAMES=1 — прошивка без link_media: только кадры до 1016 байт, как у загрузчика 1.3. */
+static int media_on,portion_seen,wire_bad;
+static unsigned portions,bad_portions,frames_sent;
+static uint32_t bad_at=0xffffffffu;
+static int link_media_fake(uint8_t first,uint8_t last){
+    if(first!=0x71 || last!=0x71)abort();
+    media_on=1;return ZM_OK;
+}
+static void usb_source(const char *name,uint8_t *bytes,size_t size){
+    selected_wad=name;wad_data=bytes;wad_length=size;
+    snprintf(usb_path,sizeof(usb_path),"build/host/usb/SYSTEM/CACHE/DOOM/%s",name);
+    snprintf(usb_tmp,sizeof(usb_tmp),"%s.$$$",usb_path);
+}
+static unsigned usb_request(char op){
+    uint8_t cmd[16]={'W',op};
+    memcpy(cmd+2,&wad_length,4);memcpy(cmd+6,selected_wad,10);
+    app->command(0x77,cmd,sizeof(cmd));
+    for(unsigned tries=0;tries<10000 && (usb_status[0]==1 || usb_status[0]==5);tries++){
+        Sleep(1);app->command(0x77,NULL,0);
+    }
+    return usb_status[0];
+}
+/* Настройки на флешке (main/wadcache.c): DEFAULT.CFG и DOOM.CFG в flash_dir. VD_TEST_FLASH — что с
+ * флешкой: ok; gone — вынута; fail — запись отказывает; corrupt — запись «удалась», но на флешку
+ * легла половина файла (ошибку записи при закрытии прошивка не сообщает). */
+static const char *flash_mode="ok",*flash_dir="build/host/usb/SYSTEM/CACHE/DOOM";
+static FILE *cfg_file;
+static int cfg_writing;
+static uint32_t cfg_bytes;
+static char cfg_path[128],cfg_tmp[136];
+static int cfg_name(const char *name){size_t n=strlen(name);return n>4 && !strcmp(name+n-4,".CFG");}
+static int cfg_open(const char *name,int mode,void **out,uint32_t *size){
+    if(cfg_file || !strcmp(name,"TEMP.CFG"))abort();          /* TEMP.CFG на флешке не бывает */
+    snprintf(cfg_path,sizeof(cfg_path),"%s/%s",flash_dir,name);snprintf(cfg_tmp,sizeof(cfg_tmp),"%s.$$$",cfg_path);
+    cfg_writing=mode==ZM_CACHE_WRITE;cfg_bytes=0;
+    cfg_file=fopen(cfg_writing?cfg_tmp:cfg_path,cfg_writing?"wb":"rb");
+    *out=cfg_file;*size=0;
+    if(!cfg_file)return ZM_NOT_FOUND;
+    if(!cfg_writing){fseek(cfg_file,0,SEEK_END);*size=ftell(cfg_file);}
+    return ZM_OK;
+}
+static int cfg_close(int keep){
+    fclose(cfg_file);cfg_file=NULL;
+    if(!cfg_writing)return ZM_OK;
+    if(!keep){remove(cfg_tmp);return ZM_OK;}
+    if(!strcmp(flash_mode,"corrupt")){
+        FILE *f=fopen(cfg_tmp,"r+b");if(!f || _chsize(_fileno(f),cfg_bytes/2))abort();fclose(f);
+    }
+    if(!MoveFileExA(cfg_tmp,cfg_path,MOVEFILE_REPLACE_EXISTING))abort();
+    printf("FLASH WRITTEN %s\n",strrchr(cfg_path,'/')+1);
+    return ZM_OK;
+}
+static int usb_remove(const char *name){
+    char path[128];
+    if(!cfg_name(name) || cfg_file)abort();
+    snprintf(path,sizeof(path),"%s/%s",flash_dir,name);
+    if(remove(path))return ZM_NOT_FOUND;
+    printf("FLASH REMOVED %s\n",name);return ZM_OK;
+}
+static int usb_ready(void){return usb_mode?strcmp(usb_mode,"absent")!=0:strcmp(flash_mode,"gone")!=0;}
+static int usb_open(const char *name,int mode,void **out,uint32_t *size){
+    if(!usb_ready()){*out=NULL;return ZM_NOT_FOUND;}
+    if(cfg_name(name))return cfg_open(name,mode,out,size);
+    if(usb_file || strcmp(name,selected_wad) || !usb_ready())abort();
+    usb_writing=mode==ZM_CACHE_WRITE;
+    usb_file=fopen(usb_writing?usb_tmp:usb_path,usb_writing?"wb":"rb");
+    *out=usb_file;*size=0;
+    if(!usb_file)return ZM_NOT_FOUND;
+    if(!usb_writing){fseek(usb_file,0,SEEK_END);*size=ftell(usb_file);}
+    return ZM_OK;
+}
+static int usb_read(void *file,uint32_t at,void *out,uint32_t count,uint32_t *got){
+    if(file && file==cfg_file){
+        if(cfg_writing)abort();
+        fseek(cfg_file,at,SEEK_SET);*got=fread(out,1,count,cfg_file);return ZM_OK;
+    }
+    if(!file || file!=usb_file || usb_writing)abort();
+    ++usb_reads;fseek(usb_file,at,SEEK_SET);
+    if(!strcmp(usb_mode,"detach") && usb_reads==7){
+        memset(out,0xa5,count);*got=count/2;return ZM_ERROR;
+    }
+    *got=fread(out,1,count,usb_file);
+    if(*got!=count || memcmp(out,wad_data+at,count)) {
+        if(strcmp(usb_mode,"stale"))abort();
+    }
+    return ZM_OK;
+}
+static int usb_write(void *file,const void *data,uint32_t n){
+    if(file && file==cfg_file){
+        if(!cfg_writing)abort();
+        cfg_bytes+=n;
+        return strcmp(flash_mode,"fail") && fwrite(data,1,n,cfg_file)==n?ZM_OK:ZM_ERROR;
+    }
+    if(!file || file!=usb_file || !usb_writing)abort();
+    unsigned writes=__atomic_add_fetch(&usb_writes,1,__ATOMIC_RELAXED);
+    /* full — флешка отказывает на третьей записи и дальше всегда (место кончилось): все попытки
+     * установки кончаются отказом. hiccup — отказ один раз (флешка «задумалась», как на плате
+     * 27.12.2026): вторая попытка проходит. */
+    if(!strcmp(usb_mode,"full") && writes>=3)return ZM_ERROR;
+    if(!strcmp(usb_mode,"hiccup") && writes==3)return ZM_ERROR;
+    if(!strcmp(usb_mode,"stop"))Sleep(8);
+    return fwrite(data,1,n,usb_file)==n?ZM_OK:ZM_ERROR;
+}
+static int usb_close(void *file,int keep){
+    if(file && file==cfg_file)return cfg_close(keep);
+    if(!file || file!=usb_file)abort();
+    fclose(usb_file);usb_file=NULL;
+    if(usb_writing){
+        if(!keep){usb_aborts++;remove(usb_tmp);}
+        else if(!strcmp(usb_mode,"commit-fail")){remove(usb_tmp);return ZM_ERROR;}
+        else{usb_commits++;if(!MoveFileExA(usb_tmp,usb_path,MOVEFILE_REPLACE_EXISTING))abort();}
+    }
+    return ZM_OK;
+}
 static void comparison_snapshot(const char *name,const uint8_t *pixels);
 static void bus_rd(void *ctx,uint32_t a,uint32_t *p,uint32_t n){
     if(a>=0x40000 && a+n*4<=0xf0000)bl_texture_bytes+=n*4;
@@ -85,6 +209,9 @@ static int config_written,config_attempts,config_fail_op,config_fail_limit;
 static int legacy_launcher;
 static unsigned event_max,file_pulls,wire_checks,wake_checks;
 static uint8_t f6_data[965],fail_reply;
+/* 76 [seq, смещение, порций]: F6 приходят подряд — складываются в f6_block и проверяются на месте */
+static uint8_t *f6_block;
+static unsigned f6_at,f6_count;
 static uint16_t f6_length;
 static int f1_ok,f4_ok;
 static _Thread_local int wire_command_active,wire_ack_delivered;
@@ -125,7 +252,13 @@ static void *host_realloc(void *p,size_t size) {
     if(!p)return host_alloc(size,0); if(!size){host_free(p);return NULL;}
     void *q=host_alloc(size,0); if(q){size_t old=((allocation*)p-1)->size;memcpy(q,p,old<size?old:size);host_free(p);}return q;
 }
-static void logline(const char *fmt,...) {va_list ap;va_start(ap,fmt);vprintf(fmt,ap);va_end(ap);putchar('\n');fflush(stdout);}
+/* Строка вместе с переводом — одним вызовом: журнал пишут несколько потоков, и чужой вывод между
+ * текстом и '\n' склеивал две строки (run_host.py не находил CONFIG READ в начале строки). */
+static void logline(const char *fmt,...) {
+    char line[2048];va_list ap;va_start(ap,fmt);int n=vsnprintf(line,sizeof(line)-1,fmt,ap);va_end(ap);
+    if(n<0 || n>(int)sizeof(line)-2)n=(int)sizeof(line)-2;
+    line[n]='\n';fwrite(line,1,n+1,stdout);fflush(stdout);
+}
 static uint32_t millis(void){return GetTickCount();}
 static void delay(uint32_t ms){if(defer_gpu && ms<=1)SwitchToThread();else Sleep(ms?ms:1);}
 typedef struct{zm_task_fn fn;void *arg;} task;
@@ -140,7 +273,9 @@ static void *mutex_create(void){CRITICAL_SECTION *m=host_alloc(sizeof(*m),0);Ini
 static void lock(void *m){EnterCriticalSection(m);}static void unlock(void *m){LeaveCriticalSection(m);}
 static void *signal_create(void){return CreateEvent(NULL,FALSE,FALSE,NULL);}
 static void signal_give(void *s){
-    if(wire_command_active==0x71 || wire_command_active==0x74){if(!wire_ack_delivered)abort();wake_checks++;}
+    /* будить задачу игры можно только после доставленного ответа; исключение — порция с неверной
+     * суммой: ответ на неё — отказ, а разбудить надо сразу, чтобы кусок попросили заново */
+    if(wire_command_active==0x71 || wire_command_active==0x74){if(!wire_ack_delivered && !wire_bad)abort();wake_checks++;}
     SetEvent(s);
 }static int signal_wait(void *s,uint32_t ms){return WaitForSingleObject(s,ms)==WAIT_OBJECT_0?0:-5;}
 static int reply(uint8_t c,const void *p,uint16_t n){
@@ -150,7 +285,13 @@ static int reply(uint8_t c,const void *p,uint16_t n){
     if(c==0xF1){if(n!=1)abort();f1_ok=*(const uint8_t*)p;}
     if(c==0xF4){if(n!=1)abort();f4_ok=*(const uint8_t*)p;}
     if(c==0xF6){if(n>sizeof(f6_data))abort();memcpy(f6_data,p,n);f6_length=n;}
+    if(c==0xF6 && f6_block && c!=fail_reply){
+        const uint8_t *r=p;unsigned count=r[5]|r[6]<<8;
+        if(r[2]!=1 || (r[3]|r[4]<<8)!=(int)f6_at || count!=n-7u || !count || count>248)abort();
+        memcpy(f6_block+f6_at,r+7,count);f6_at+=count;f6_count++;
+    }
     if(c==0xF3){if(n>sizeof(reported_status))abort();memcpy(reported_status,p,n);reported_length=n;}
+    if(c==0xF7){if(n!=2 || !usb_mode || ((const uint8_t*)p)[1]>100)abort();memcpy(usb_status,p,n);}
     if(c==fail_reply){fail_reply=0;return ZM_ERROR;}
     if((c==0xF1 || c==0xF4) && n==1 && *(const uint8_t*)p)wire_ack_delivered=1;
     return 0;
@@ -173,6 +314,21 @@ static void wire_fetch(const uint8_t *seq,unsigned at,unsigned n,int expected,un
     if(expected && block)memcpy(block+at,f6_data+7,length);
     wire_checks++;
 }
+/* VD_TEST_FS_SILENT: Z80 не ответила вовремя на запись настроек (на карте долго ищется место) — игра
+ * обязана дождаться предела, счесть настройки незаписанными и идти дальше. Ответ приходит поздно,
+ * перед следующей операцией, и должен быть отвергнут: у него прежний номер. */
+static uint8_t late_answer[9];
+static int late_pending;
+/* Кусок больше 960 байт — как загрузчик 1.4.4: по восемь порций на запрос. */
+static void wire_burst(const uint8_t *seq,unsigned len,uint8_t *block){
+    for(unsigned at=0;at<len;) {
+        uint8_t req[5]={seq[0],seq[1],(uint8_t)at,(uint8_t)(at>>8),8};
+        unsigned left=(len-at+247)/248;
+        f6_block=block;f6_at=at;f6_count=0;
+        if(app->command(0x76,req,5)!=ZM_OK || f6_count!=(left<8?left:8))abort();
+        f6_block=NULL;at=f6_at;wire_checks++;
+    }
+}
 static int event(uint8_t c,const void *p,uint16_t n,uint32_t timeout){
     (void)timeout;const uint8_t *b=p;
     /* Как Application::sendEvent: слишком длинное событие отвергается без ожидания. */
@@ -184,13 +340,60 @@ static int event(uint8_t c,const void *p,uint16_t n,uint32_t timeout){
         uint32_t at=b[29]|b[30]<<8|b[31]<<16|b[32]<<24,size=0;
         snprintf(path,sizeof(path),"%s/%s",card,b+3);snprintf(other,sizeof(other),"%s/%s",card,b+16);
         int cfg=strlen((const char*)b+3)>4 && !strcmp((const char*)b+3+strlen((const char*)b+3)-4,".CFG");
-        if(strchr((const char*)b+3,'/') || strchr((const char*)b+3,'\\') || len>960)abort();
+        if(strchr((const char*)b+3,'/') || strchr((const char*)b+3,'\\') || len>(op==3?16384u:op==1?8192u:960u))abort();
+        /* VD_TEST_OLD_BLOCK: загрузчик до 1.4.4 больше 960 байт не берёт — отказ 0x10, файл не тронут */
+        int refuse=(op==3 || op==1) && len>960 && (getenv("VD_TEST_OLD_BLOCK")!=NULL || (op==1 && legacy_launcher));
+        if(refuse)printf("BLOCK REFUSED bytes=%u\n",len);
+        if(op==3)printf("BLOCK bytes=%u\n",len);
+        if(op==1)printf("FREAD %s at=%u bytes=%u\n",b+3,at,len);
+        if(op==1 && len>960 && !refuse){
+            /* Как загрузчик 1.4.5: длинный кусок файла — порцией DMA 71, ответа 74 нет. Первая порция
+             * приходит испорченной: DOOM.ELF обязан попросить её заново. Просить такое можно, только
+             * если порции WAD уже приходили. */
+            static uint8_t part[8192+5];static int spoiled;
+            if(!media_on || !portion_seen)abort();
+            FILE *g=fopen(path,"rb");if(!g)abort();fseek(g,at,SEEK_SET);
+            if(fread(part+5,1,len,g)!=len)abort();fclose(g);
+            part[0]=b[0];part[1]=b[1];part[2]=len;part[3]=(len>>8)|0x80;part[4]=0;
+            for(unsigned i=0;i<len;i++)part[4]^=part[5+i];
+            /* VD_TEST_SHORT_PORTION: порции всегда приходят короче, чем обещано (так режет их Unreal NG):
+             * после трёх попыток DOOM.ELF обязан перейти на куски по 960 байт, а не ждать. */
+            if(getenv("VD_TEST_SHORT_PORTION")){
+                wire_bad=1;wire_ack(0x71,part,len,0);wire_bad=0;
+                printf("FREAD SHORT\n");return ZM_OK;
+            }
+            if(!spoiled){
+                spoiled=1;part[5+len/3]^=0x10;
+                wire_bad=1;wire_ack(0x71,part,len+5,0);wire_bad=0;
+                printf("FREAD SPOILED\n");return ZM_OK;
+            }
+            uint8_t plain[4+8]={b[0],b[1],8,0};
+            wire_ack(0x71,plain,12,0);                 /* кадр 71 — только для WAD */
+            part[0]^=1;wire_ack(0x71,part,len+5,0);part[0]^=1;
+            fail_reply=0xF1;wire_ack(0x71,part,len+5,1);
+            wire_ack(0x71,part,len+5,1);
+            wire_ack(0x71,part,len+5,0);
+            return ZM_OK;
+        }
         uint8_t answer[969]={b[0],b[1],0};unsigned count=0;FILE *f=NULL;int status=0;
-        uint8_t block[960],foreign[3]={b[0]^1,b[1],0};
+        static uint8_t block[16384];uint8_t foreign[3]={b[0]^1,b[1],0};
+        if(late_pending){late_pending=0;wire_ack(0x74,late_answer,9,0);}
+        if(op==3 && cfg && getenv("VD_TEST_FS_SILENT")){
+            memset(late_answer,0,9);memcpy(late_answer,b,2);late_answer[2]=0x21;late_pending=1;
+            printf("SILENT op=%u %s\n",op,b+3);return ZM_OK;
+        }
         wire_fetch(foreign,0,4,0,0,NULL);
         wire_fetch(b,0,1,0,0,NULL);
         wire_fetch(b,0,2,0,0,NULL);      /* запрос 0.1.8 без смещения */
-        if(op==3 && !legacy_launcher){
+        if(refuse)status=0x10;
+        else if(op==3 && len>960 && !legacy_launcher){
+            uint8_t too_many[5]={b[0],b[1],0,0,9};
+            f6_length=0;app->command(0x76,too_many,5);if(f6_length!=7 || f6_data[2])abort();
+            wire_ack(0x74,answer,9,0);  /* успех до получения данных запрещён */
+            wire_burst(b,len,block);
+            wire_fetch(b,len,4,0,0,NULL);              /* за концом блока */
+            file_pulls++;
+        } else if(op==3 && !legacy_launcher){
             wire_ack(0x74,answer,9,0);  /* успех до получения данных запрещён */
             unsigned first=len<248?len:248;
             fail_reply=0xF6;wire_fetch(b,0,4,1,first,NULL);
@@ -203,11 +406,12 @@ static int event(uint8_t c,const void *p,uint16_t n,uint32_t timeout){
         } else if(op!=3)wire_fetch(b,0,4,0,0,NULL);
         switch(op) {
         case 0: f=fopen(path,"rb");if(!f){status=0x19;break;}fseek(f,0,SEEK_END);size=ftell(f);break;
-        case 1: f=fopen(path,"rb");if(!f){status=0x19;break;}fseek(f,at,SEEK_SET);count=fread(answer+9,1,len,f);if(count!=len)status=1;break;
+        case 1: if(refuse){status=0x10;break;}
+            f=fopen(path,"rb");if(!f){status=0x19;break;}fseek(f,at,SEEK_SET);count=fread(answer+9,1,len,f);if(count!=len)status=1;break;
         case 2: if(cfg){config_attempts++;printf("CONFIG ATTEMPT %d ms=%u\n",config_attempts,millis()-hotkeys_start);}
             f=fopen(path,"wb");if(!f)status=0x21;break;
         /* config-fail: отказ SD на записи TEMP.CFG — как fail для сохранений */
-        case 3: if(legacy_launcher){status=0x10;break;}
+        case 3: if(legacy_launcher || refuse){status=0x10;break;}
             if(test_mode==3 || (test_mode==8 && cfg) || (cfg && config_fail_op==3 && config_attempts<=config_fail_limit)){status=0x21;break;}f=fopen(path,"r+b");if(!f){status=0x21;break;}fseek(f,at,SEEK_SET);if(fwrite(block,1,len,f)!=len)status=0x21;break;
         case 4: if(cfg && config_fail_op==4 && config_attempts<=config_fail_limit){status=0x21;break;}
             if(!MoveFileExA(path,other,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))status=0x21;
@@ -229,14 +433,32 @@ static int event(uint8_t c,const void *p,uint16_t n,uint32_t timeout){
     if(c!=0xE4 || n!=8)abort();
     uint32_t at=b[2]|b[3]<<8|b[4]<<16|b[5]<<24;unsigned len=b[6]|b[7]<<8;
     if(wad_trace)fwrite(b+2,6,1,wad_trace);
-    if(at>wad_length || len>wad_length-at || len>1016)abort();
-    uint8_t answer[1020];answer[0]=b[0];answer[1]=b[1];answer[2]=len;answer[3]=len>>8;memcpy(answer+4,wad_data+at,len);
+    /* Как загрузчик 1.4: кусок с границы сектора — порцией DMA, если DOOM.ELF её разрешил; прочее —
+     * кадром до 1016 байт. Длинный кусок до первой порции или не с границы сектора DOOM.ELF просить
+     * не должен: настоящий старый загрузчик на такое показывает ошибку. */
+    int portion=media_on && !legacy_launcher && len && !(at&511);
+    if(at>wad_length || len>wad_length-at || len>(portion?8192u:1016u) || (len>1016 && !portion_seen))abort();
+    static uint8_t answer[8192+5];
+    unsigned head=portion?5:4;
+    answer[0]=b[0];answer[1]=b[1];answer[2]=len;answer[3]=(len>>8)|(portion?0x80:0);
+    if(portion){uint8_t x=0;for(unsigned i=0;i<len;i++)x^=wad_data[at+i];answer[4]=x;}
+    memcpy(answer+head,wad_data+at,len);
+    /* Изредка порция приходит испорченной (один раз на своё смещение): DOOM.ELF обязан ответить
+     * отказом, сразу проснуться и попросить кусок заново — тогда он получит верную. */
+    if(portion && len>=512 && ++portions%97==5 && bad_at!=at){
+        bad_at=at;answer[head+len/2]^=0x40;
+        wire_bad=1;wire_ack(0x71,answer,len+head,0);wire_bad=0;
+        bad_portions++;
+        return ZM_OK;
+    }
+    if(!portion)frames_sent++;
     requests++;read_bytes+=len;
     if(gamestate==GS_LEVEL && demoplayback && leveltime>35){demo_level_bytes+=len;demo_level_reads++;}
-    answer[0]^=1;wire_ack(0x71,answer,len+4,0);answer[0]^=1;
-    fail_reply=0xF1;wire_ack(0x71,answer,len+4,1);
-    wire_ack(0x71,answer,len+4,1);
-    wire_ack(0x71,answer,len+4,0);
+    answer[0]^=1;wire_ack(0x71,answer,len+head,0);answer[0]^=1;
+    fail_reply=0xF1;wire_ack(0x71,answer,len+head,1);
+    wire_ack(0x71,answer,len+head,1);
+    wire_ack(0x71,answer,len+head,0);
+    if(portion)portion_seen=1;
     return ZM_OK;
 }
 static int pcm_open(const zm_pcm_format_t *f){if(f->rate!=22050 || f->channels!=2)abort();return 0;}
@@ -329,6 +551,11 @@ static unsigned ps2_bytes(uint8_t *out){
     for(unsigned i=0;i<ps2_now_n;i++)if(!ps2_in(ps2_was,ps2_was_n,ps2_now[i])){if(ps2_now[i].ext)out[n++]=0xE0;out[n++]=ps2_now[i].code;}
     memcpy(ps2_was,ps2_now,sizeof(ps2_now));ps2_was_n=ps2_now_n;ps2_now_n=0;return n;
 }
+static void usb_report(int asked,unsigned sd_before) {
+    printf("MEDIA portions=%u bad=%u frames=%u\n",portions,bad_portions,frames_sent);
+    printf("USB mode=%s status=%u asked=%d usb_reads=%u writes=%u commits=%u aborts=%u sd_before=%u sd_game=%u\n",
+           usb_mode,usb_status[0],asked,usb_reads,usb_writes,usb_commits,usb_aborts,sd_before,read_bytes-sd_before);
+}
 int main(int argc,char **argv){
     if(argc!=3){fprintf(stderr,"usage: host DOOM1.WAD save|load|fail|menu|mouse|config|config-fail|config-options|demo|startfail-game|startfail-audio\n");return 2;}
     fail_task=!strcmp(argv[2],"startfail-game")?1:!strcmp(argv[2],"startfail-audio")?2:0;
@@ -343,6 +570,8 @@ int main(int argc,char **argv){
     if(test_mode==11)card="build/host/card-sound";
     if(test_mode==12)card="build/host/card-hotkeys";
     if(!strncmp(argv[2],"defaults-",9))card="build/host/card-types";
+    if(!strncmp(argv[2],"usb-",4))card="build/host/card-usb";
+    if(!strcmp(argv[2],"usb-load"))test_mode=2;
     config_fail_op=!strcmp(argv[2],"hotkeys-fail-rename")?4:
                    (!strcmp(argv[2],"hotkeys-fail-write") || !strcmp(argv[2],"hotkeys-recover"))?3:0;
     config_fail_limit=!strcmp(argv[2],"hotkeys-recover")?2:1000000;
@@ -359,6 +588,20 @@ int main(int argc,char **argv){
     zm_core_t core={0};core.size=sizeof(core);core.abi_major=1;core.abi_minor=3;core.alloc=host_alloc;core.realloc=host_realloc;core.free=host_free;core.log=logline;core.millis=millis;core.delay=delay;
     core.task_start=task_start;core.mutex_create=mutex_create;core.mutex_lock=lock;core.mutex_unlock=unlock;core.signal_create=signal_create;core.signal_give=signal_give;core.signal_wait=signal_wait;
     core.reply=reply;core.event=event;core.pcm_open=pcm_open;core.pcm_write=pcm_write;core.pcm_queued_ms=pcm_queued_ms;core.pcm_flush=nothing;core.pcm_close=nothing;core.ft_open=ft_open;core.ft_write=ft_write;core.ft_read=ft_read;core.ft_close=nothing;
+    if(!getenv("VD_TEST_FRAMES"))core.link_media=link_media_fake;
+    if(!strncmp(argv[2],"usb-",4)){
+        usb_mode=argv[2]+4;core.abi_minor=23;
+        if(!strncmp(usb_mode,"doom2-",6))selected_wad="DOOM2.WAD";
+        usb_source(selected_wad,wad_data,wad_length);
+        core.cache_ready=usb_ready;core.cache_open=usb_open;core.cache_read=usb_read;
+        core.cache_write=usb_write;core.cache_close=usb_close;core.cache_remove=usb_remove;
+        if(!strcmp(usb_mode,"legacy")){core.size=offsetof(zm_core_t,cache_ready);core.abi_minor=22;}
+    }
+    if(getenv("VD_TEST_FLASH")){
+        flash_mode=getenv("VD_TEST_FLASH");flash_dir="build/host/flash-config";core.abi_minor=23;
+        core.cache_ready=usb_ready;core.cache_open=usb_open;core.cache_read=usb_read;
+        core.cache_write=usb_write;core.cache_close=usb_close;core.cache_remove=usb_remove;
+    }
     if(!strcmp(argv[2],"video-transfer")) {
         test_mode=5;vd_core=&core;vd_running=1;I_VideoBuffer=calloc(1,64000);
         uint32_t pal[128];for(unsigned i=0;i<128;i++)pal[i]=i*0x1010101u;
@@ -402,7 +645,63 @@ int main(int argc,char **argv){
         return started==ZM_NO_MEMORY && task_attempt==fail_task && joined && elapsed<1000 && !requests?0:1;
     }
     if(started)return 3;
-    uint8_t config[14];memcpy(config,&wad_length,4);memcpy(config+4,"DOOM1.WAD",10);app->command(0x70,config,14);
+    uint8_t config[14];memcpy(config,&wad_length,4);memcpy(config+4,selected_wad,10);
+    unsigned sd_before=0;
+    int asked=0;
+    if(usb_mode){
+        uint32_t began=millis();
+        int stopping=!strcmp(usb_mode,"stop");
+        if(!strncmp(usb_mode,"pair-",5)){
+            uint8_t *first=wad_data;size_t first_size=wad_length;
+            FILE *other=fopen("dist/SD/DOOM VDAC4/DOOM2.WAD","rb");if(!other)return 16;
+            fseek(other,0,SEEK_END);size_t second_size=ftell(other);rewind(other);
+            uint8_t *second=malloc(second_size);
+            if(fread(second,1,second_size,other)!=second_size)return 17;
+            fclose(other);
+            if(usb_request('Y')!=4)return 18; /* unprobed file */
+            unsigned a=usb_request('?');
+            usb_source("DOOM2.WAD",second,second_size);
+            unsigned b=usb_request('?');
+            if((a!=2 && a!=3) || (b!=2 && b!=3))return 19;
+            asked=a==2 || b==2;
+            if(a==2){
+                usb_source("DOOM1.WAD",first,first_size);
+                if(usb_request('Y')!=3)return 20;
+            }
+            if(b==2){
+                usb_source("DOOM2.WAD",second,second_size);
+                if(usb_request('Y')!=3)return 21;
+            }
+            if(!strcmp(usb_mode,"pair-second"))usb_source("DOOM2.WAD",second,second_size);
+            else usb_source("DOOM1.WAD",first,first_size);
+            memcpy(config,&wad_length,4);memcpy(config+4,selected_wad,10);
+        }else{
+            app->command(0x77,config,sizeof(config));
+            while(millis()-began<18000){
+                if(usb_status[0]==2){
+                    if(asked++)abort();
+                    if(!strcmp(usb_mode,"decline"))break;
+                    app->command(0x77,(const uint8_t*)"Y",1);
+                }else if(usb_status[0]!=1 && usb_status[0]!=5)break;
+                if(stopping && __atomic_load_n(&usb_writes,__ATOMIC_RELAXED)>=2)break;
+                Sleep(1);app->command(0x77,NULL,0);
+            }
+        }
+        sd_before=read_bytes;
+        if(!stopping){
+            if(usb_status[0]==1 || usb_status[0]==5 || vd_state!=0)return 13;
+            app->command(0x70,config,14);
+            while(vd_state==1 && millis()-began<25000)Sleep(5);
+            if(vd_state!=2)return 14;
+        }
+        if(strcmp(usb_mode,"save") && strcmp(usb_mode,"load")){
+            app->stop();
+            if(WaitForMultipleObjects(thread_count,threads,TRUE,5000)!=WAIT_OBJECT_0 || usb_file)return 15;
+            fclose(pcm_file);
+            usb_report(asked,sd_before);
+            return 0;
+        }
+    }else app->command(0x70,config,14);
     if(fail_ft) {
         uint32_t start=millis();
         while(__atomic_load_n(&vd_state,__ATOMIC_ACQUIRE)!=255 && millis()-start<10000)Sleep(10);
@@ -544,12 +843,17 @@ int main(int argc,char **argv){
         app->command(0x75,keys,(uint16_t)(4+ps2_bytes(keys+4)));Sleep(20);
     }
     int state=vd_state;app->stop();WaitForMultipleObjects(thread_count,threads,TRUE,20000);fclose(pcm_file);if(wad_trace)fclose(wad_trace);if(gpu_stats)fclose(gpu_stats);
+    printf("MEDIA portions=%u bad=%u frames=%u\n",portions,bad_portions,frames_sent);
     printf("WIRE max_event=%u pulls=%u checks=%u wake_after_reply=%u legacy=%d\n",event_max,file_pulls,wire_checks,wake_checks,legacy_launcher);
     printf("BL616 pixel-identical frames=%u\n",verified_frames);
     printf("VIDEO verified=%u pixel_bytes=%llu palette_bytes=%llu full_frame_baseline=%u\n",verified_video,
         (unsigned long long)total_fb_bytes,(unsigned long long)total_pal_bytes,frame*64512);
     if(old_bl616 && (vd_gpu_enabled || copro.fault || copro.rp || copro.wp))return 4;
     printf("RESULT state=%d level=%d:%d gamestate=%d tics=%d ammo=%d frames=%u reads=%u bytes=%u peak_heap=%zu sound_peak=%.5f sound_rms=%.5f\n",state,gameepisode,gamemap,gamestate,leveltime,players[0].ammo[am_clip],frame,requests,read_bytes,peak,sound_peak,sqrt(sound_energy/(sound_samples?sound_samples:1)));
+    if(usb_mode){
+        if(usb_file)return 15;
+        usb_report(asked,sd_before);
+    }
     if(test_mode==3)return state==255 && save_requested && !save_done?0:1;
     /* выход из меню — штатный (3) и при отказе SD на записи настроек (config-fail) */
     if(test_mode==10) {

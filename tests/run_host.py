@@ -87,22 +87,70 @@ def run_config_types(out,wad):
             print(f'defaults-{mode}{"-read" if reload else ""}: '+log.strip().splitlines()[-1],flush=True)
     return len(cases)*2
 
+def run_flash_config(out,wad):
+    """Настройки на флешке ESP: первая запись, чтение, вынутая флешка, отказ и порча записи."""
+    card=out/'card-config';flash=out/'flash-config';names=('DEFAULT.CFG','DOOM.CFG')
+    for d in (card,flash):shutil.rmtree(d,ignore_errors=True);d.mkdir()
+    (card/'DEFAULT.CFG').write_bytes(DEFAULT_CFG);(card/'DOOM.CFG').write_bytes(DOOM_CFG)
+    def value(folder):
+        p=folder/'DEFAULT.CFG'
+        return int(re.search(r'^mouse_sensitivity +(\d+)',p.read_text(),re.M)[1]) if p.exists() else None
+    # Каждый прогон двигает ползунок мыши на 1 и выходит: прочитано, стало на карте, стало на флешке.
+    cases=[('ok','config',3,3,4),          # флешка пуста: прочитано с карты, записано на флешку, карта цела
+           ('ok','config',4,3,5),          # дальше — только флешка
+           ('gone','config',3,4,5),        # флешку вынули: настройки с карты и на карту
+           ('fail','config',5,6,None),     # флешка не пишет: на карту, прежний файл с флешки убран
+           ('corrupt','config',6,7,None)]  # легла половина файла: замечено, то же самое
+    def play(step,mode,arg,read):
+        env=dict(os.environ,VD_TEST_FLASH=mode)
+        result=subprocess.run([str(out/'host.exe'),str(wad),arg],cwd=ROOT,env=env,capture_output=True,timeout=70)
+        log=result.stdout.decode(errors='replace')+result.stderr.decode(errors='replace')
+        (out/f'flash-{step}-{mode}.log').write_text(log)
+        assert not result.returncode,(step,mode,log[-2500:])
+        wire_read(log);fields,macro=config_read(log)
+        assert fields['mouse_sensitivity']==str(read) and macro=='Hi there',(step,mode,fields,macro)
+        assert fields['vdac4_mouse_scale']=='7',fields
+        assert sorted(p.name for p in flash.iterdir()) in ([],sorted(names)),list(flash.iterdir())
+        assert not (card/'TEMP.CFG').exists() or arg=='config-fail'
+        print(f'flash-{step}-{mode}: read {read}, card {value(card)}, flash {value(flash)}',flush=True)
+        return log
+    for step,(mode,arg,read,on_card,on_flash) in enumerate(cases):
+        before=[(card/n).read_bytes() for n in names]
+        log=play(step,mode,arg,read)
+        assert (value(card),value(flash))==(on_card,on_flash),(step,mode,value(card),value(flash),log[-2500:])
+        if mode=='ok':
+            assert log.count('FLASH WRITTEN')==2 and 'CONFIG ATTEMPT' not in log,'card touched although the flash works'
+            assert [(card/n).read_bytes() for n in names]==before
+        if mode in ('fail','corrupt'):
+            assert log.count('not written to USB, using Evo SD')==2 and log.count('CONFIG WRITTEN')==2,log[-2500:]
+        if mode=='fail':assert log.count('FLASH REMOVED')==2
+        assert ('DEFAULT.CFG from USB' in log)==(step in (1,3))
+    # Не пишет ни флешка, ни карта: прежние настройки остаются там, где были.
+    for n in names:shutil.copy(card/n,flash/n)
+    before=[(d/n).read_bytes() for d in (card,flash) for n in names]
+    log=play(len(cases),'fail','config-fail',7)
+    assert [(d/n).read_bytes() for d in (card,flash) for n in names]==before and 'FLASH REMOVED' not in log
+    return len(cases)+1
+
 def main():
     wad=Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'tests/data/DOOM1.WAD')
     out=ROOT/'build/host';slot=out/'card/D1SAVE0.DSG';card=out/'card-config'
     # Existing test card files are preserved: the game explicitly replaces slot 0.
     # Настройки — на своей карте card-config, каждый прогон run_host начинает её заново.
     logs={}
-    for mode in ('startfail-game','startfail-audio','ft-unavailable','video-transfer','old-bl616','save','load','fail','menu','mouse',
-                 'config','config-again','config-fail','config-options','demo'):
+    for mode in ('startfail-game','startfail-audio','ft-unavailable','video-transfer','old-bl616','save-960','load-960','save','load','load-short','fail','menu','mouse',
+                 'config','config-again','config-fail','config-silent','config-options','demo'):
         before=hashlib.sha256(slot.read_bytes()).hexdigest() if mode=='fail' else None
         if mode=='config':
             shutil.rmtree(card,ignore_errors=True);card.mkdir()
             (card/'DEFAULT.CFG').write_bytes(DEFAULT_CFG);(card/'DOOM.CFG').write_bytes(DOOM_CFG)
-        if mode=='config-fail':settings=[(card/n).read_bytes() for n in ('DEFAULT.CFG','DOOM.CFG')]
+        if mode in ('config-fail','config-silent'):settings=[(card/n).read_bytes() for n in ('DEFAULT.CFG','DOOM.CFG')]
         env=os.environ.copy()
         if mode=='old-bl616':env['VD_TEST_OLD_BL616']='1'
-        arg={'old-bl616':'save','config-again':'config'}.get(mode,mode)
+        if mode=='config-silent':env['VD_TEST_FS_SILENT']='1'
+        if mode in ('save-960','load-960'):env['VD_TEST_OLD_BLOCK']='1'
+        if mode=='load-short':env['VD_TEST_SHORT_PORTION']='1'
+        arg={'save-960':'save','load-960':'load','load-short':'load','old-bl616':'save','config-again':'config','config-silent':'config-fail'}.get(mode,mode)
         result=subprocess.run([str(out/'host.exe'),str(wad),arg],cwd=ROOT,env=env,capture_output=True,timeout=70)
         log=result.stdout.decode(errors='replace')+result.stderr.decode(errors='replace')
         (out/f'{mode}.log').write_text(log);logs[mode]=log
@@ -113,6 +161,26 @@ def main():
         if mode=='menu':assert slot.read_bytes().split(b'\0')[0].endswith(b'D'),'keyboard save-name text did not arrive'
         if mode=='old-bl616':assert 'software renderer on ESP' in log
         if mode=='mouse':assert 'MOUSE forward=' in log
+        # Сохранение: куски до 16 КБ; загрузчик до 1.4.4 от них отказался — дальше по 960 байт.
+        if mode in ('save','save-960'):
+            blocks=[int(x) for x in re.findall(r'^BLOCK bytes=(\d+)',log,re.M)];refused=log.count('BLOCK REFUSED')
+            assert len(slot.read_bytes())>16384 and re.search(r'doom: TEMP\.DSG: \d+ bytes to Evo SD in \d+ ms',log),log[-1500:]
+            if mode=='save':assert not refused and max(blocks)==16384 and len(blocks)<=6,blocks
+            else:assert refused==1 and max(blocks[1:])==960 and len(blocks)>17,(refused,blocks)
+        # Загрузка: куски по 8 КБ порциями DMA, испорченная просится заново; старый загрузчик — по 960.
+        if mode in ('load','load-960','load-short'):
+            assert 'LOADED ammo=' in log
+            reads=[(int(a),int(n)) for a,n in re.findall(r'^FREAD D1SAVE0\.DSG at=(\d+) bytes=(\d+)',log,re.M)]
+            size=len(slot.read_bytes());got=re.search(r'doom: D1SAVE0\.DSG: (\d+) bytes from Evo SD in \d+ ms',log)
+            assert got and int(got[1])==size,log[-1500:]
+            if mode=='load':assert log.count('FREAD SPOILED')==1 and len(reads)==(size+7679)//7680+1 and reads[0]==reads[1],reads
+            elif mode=='load-short':assert log.count('FREAD SHORT')==3 and len(reads)==(size+959)//960+3,reads
+            else:assert log.count('BLOCK REFUSED')==1 and len(reads)==(size+959)//960+1 and max(n for a,n in reads[1:])==960,reads
+        # Список сохранений в меню: из каждого файла — только начало.
+        if mode=='menu':
+            reads=[int(n) for n in re.findall(r'^FREAD \w+\.DSG at=\d+ bytes=(\d+)',log,re.M)]
+            assert 'doom: list of saved games read in ' in log and reads and max(reads)<=960,reads
+            assert len(reads)<=6*log.count('doom: list of saved games read in '),reads
         # 12 с демо 1 (E1M5): посреди уровня ни одного чтения WAD — уровень с предзагрузкой, звуки
         # загружены на заставке (до 0.1.7 — 450 чтений, 360 КБ: рывки демо)
         if mode=='demo':assert 'DEMO level=1:5' in log and 'level_reads=0 level_bytes=0' in log,log[-1500:]
@@ -120,7 +188,7 @@ def main():
             # Прочитано при старте: ползунок меню 3, 4, 5, 5 — значение, записанное прошлым выходом
             # (config-fail ничего не записал).
             fields,macro=config_read(log)
-            sensitivity={'config':3,'config-again':4,'config-fail':5,'config-options':5}[mode]
+            sensitivity={'config':3,'config-again':4,'config-fail':5,'config-silent':5,'config-options':5}[mode]
             assert fields['mouse_sensitivity']==str(sensitivity),f'{mode}: {fields}'
             assert (fields['sfx'],fields['music'],fields['mixer_music'])==('3','11','88'),fields
             assert (fields['vdac4_mouse_scale'],fields['vdac4_bilinear'],fields['mouse_acceleration'])==('7','0','1.500'),f'{mode}: {fields}'
@@ -141,7 +209,9 @@ def main():
             assert re.search(r'^sfx_volume +3$',main_cfg,re.M) and re.search(r'^music_volume +11$',main_cfg,re.M),main_cfg
             assert re.search(r'^key_fire +163$',main_cfg,re.M) and '"Hi there"' in main_cfg and 'unknown_variable' not in main_cfg
             assert re.search(r'^vdac4_mouse_scale +7$',extra_cfg,re.M) and re.search(r'^mouse_acceleration +1\.500000$',extra_cfg,re.M),extra_cfg
-        if mode=='config-fail':
+        if mode=='config-silent':
+            assert log.count('SILENT op=3 TEMP.CFG')==2 and log.count('on TEMP.CFG: no answer in 3 s')==2,log[-2500:]
+        if mode in ('config-fail','config-silent'):
             assert [(card/n).read_bytes() for n in ('DEFAULT.CFG','DOOM.CFG')]==settings,'failed SD write changed settings'
             assert 'TEMP.CFG not written' in log and 'CONFIG WRITTEN' not in log
             assert log.count('CONFIG ATTEMPT ')==2,'failed settings retried without changes'
@@ -177,6 +247,7 @@ def main():
         print(mode+': '+log.strip().splitlines()[-1])
     hotkeys_count=run_hotkeys(out,wad)
     types_count=run_config_types(out,wad)
+    flash_count=run_flash_config(out,wad)
     # Новый ELF со старым SPG: старый ServeFile отвергает write без данных статусом 10.
     # Проверяем настоящий ELF и неизменность предыдущих целевых файлов.
     for mode,files in [('wire-old-spg-save',[slot]),
@@ -194,5 +265,5 @@ def main():
     from PIL import Image
     for name in ('title','game','sound-menu'):Image.open(out/f'{name}.ppm').save(out/f'{name}.png')
     print('PASS: startup failure cleanup, 24 KiB stack budget, old BL616 fallback, video transfer, game loop, sound, persistent save/load, failed SD write, keyboard save menu, Kempston mouse, DEFAULT.CFG/DOOM.CFG read, write on Options exit and menu quit, failed settings write, demo without mid-level WAD reads')
-    print(f'PASS: {24+hotkeys_count+types_count} processes; Music/SFX startup mixer levels, PS/2 Sound Volume, Backspace/Esc/F4/batched keys, restart, 0/15, unchanged menu without writes; PS/2 hotkeys, debounce, reset/reload, no-op/revert, SD write/rename failure and recovery; bound int/float/string/key changes in both collections; events <=63, write data via 76/F6, wrong/repeated seq, premature 74, reply failures/order, old SPG refusal')
+    print(f'PASS: {24+hotkeys_count+types_count+flash_count} processes; settings on the USB drive: first write, read, drive removed, write failure, silent corruption, both media failing; Music/SFX startup mixer levels, PS/2 Sound Volume, Backspace/Esc/F4/batched keys, restart, 0/15, unchanged menu without writes; PS/2 hotkeys, debounce, reset/reload, no-op/revert, SD write/rename failure and recovery; bound int/float/string/key changes in both collections; events <=63, write data via 76/F6, wrong/repeated seq, premature 74, reply failures/order, old SPG refusal')
 if __name__=='__main__':main()

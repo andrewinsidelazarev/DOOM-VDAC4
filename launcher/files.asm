@@ -1,6 +1,13 @@
 ; E5 [seq16,op,name13,other13,offset32,count16] — только заголовок, 35 байт.
 ; Запись: 76 [seq16,offset16] -> F6 [seq16,ok8,offset16,count16,data] — порции до 248 байт (кадр к Z80
-; не больше 256 байт), всего до 960 байт данных.
+; не больше 256 байт). Данных в одной операции — до FS_BLOCK (16 КБ, с 1.4.4; раньше 960 байт): они
+; собираются в странице RAW_PAGE и ложатся на карту одним WRITE_AT. С кусками по 960 байт
+; сохранение 17 КБ искало файл и переписывало его запись в каталоге 18 раз — игра стояла ~3 с.
+; Если кусок больше 960 (так просит только DOOM.ELF 1.4.4+), запрос — 76 [seq16,offset16,порций8]:
+; ESP присылает до PULL_AHEAD порций подряд, без запроса на каждую.
+; Чтение больше 960 байт (DOOM.ELF 1.4.5+, до RAW_MAX): файл читается прямо в страницу RAW_PAGE и
+; уходит порцией DMA, как кусок WAD: 71 [seq16,count16 + #8000,xor8,data] (wadfast.asm). Ответа 74
+; тогда нет; отказ карты — 74 со статусом, порций прошивка не берёт — статус #10.
 ; Результат: 74 [seq16,status8,count16,size32,data]. Имена — относительно GameDir.
 ; 0 stat, 1 read, 2 create/truncate, 3 write, 4 replace/rename, 5 delete, 6 sync.
 ServeFile:
@@ -45,17 +52,32 @@ ServeFile:
         ld de,FileFx+4
         ld bc,6
         ldir                   ; offset copied; count put separately below
-        ld hl,(ProtoBuf+33)
-        ld (FileFx+10),hl
-        ld (FileCount),hl
-        ld de,961
-        or a
-        sbc hl,de
-        jp nc,.invalid
         ld a,(ProtoBuf+2)
         ld (FileOp),a
         cp 7
         jp nc,.invalid
+        ld hl,(ProtoBuf+33)
+        ld (FileFx+10),hl
+        ld (FileCount),hl
+        ld de,FS_BLOCK+1                ; запись — до 16 КБ
+        cp 3
+        jr z,.limit
+        ld de,FS_FRAME+1                ; чтение — сколько входит в ответ 74,
+        dec a
+        jr nz,.limit
+        push hl
+        push de
+        call RawProbe
+        pop de
+        pop hl
+        dec a
+        jr nz,.limit
+        ld de,RAW_MAX+1                 ; а порцией DMA, если прошивка их берёт, — до 8 КБ
+.limit:
+        or a
+        sbc hl,de
+        jp nc,.invalid
+        ld a,(FileOp)                   ; проверка длины номер операции испортила
         cp 6
         jp z,.sync
         cp 5
@@ -94,10 +116,12 @@ ServeFile:
         jp nz,.invalid
         ; Данные записи — ответами F6 на команду 76: очередь событий ESP вмещает лишь 63 байта,
         ; а кадр к Z80 — не больше 256 байт (аппаратная очередь ZiFi; кадр ~1 КБ на плате терялся
-        ; целиком — 0.1.8). Порции до PIECE байт, как NET_CHUNK у ZiFi SPG, собираются в PutBuf+9;
+        ; целиком — 0.1.8). Порции до PIECE байт, как NET_CHUNK у ZiFi SPG, собираются в RAW_BUF;
         ; WRITE_AT — только когда собран и проверен весь блок, ошибка или чужой seq файл не меняют.
         ld hl,0
         ld (PullAt),hl
+        xor a
+        ld (PullAhead),a
 .pull:
         ld hl,(PullAt)
         ld de,(FileCount)
@@ -106,13 +130,26 @@ ServeFile:
         jp nc,.pulled                   ; собрано всё
         ld a,PULL_TRIES
         ld (PullTries),a
+        ld hl,PullAhead                 ; порция уже попрошена прошлым запросом — ждать её
+        ld a,(hl)
+        or a
+        jr z,.pull_try
+        dec (hl)
+        jr .pull_wait
 .pull_try:
-        ld hl,(PutBuf)                  ; 76 [seq, смещение]
+        ld hl,(PutBuf)                  ; 76 [seq, смещение] или 76 [seq, смещение, порций]
         ld (PullReq),hl
         ld hl,(PullAt)
         ld (PullReq+2),hl
-        ld hl,PullReq
+        call FileBig
         ld bc,4
+        ld a,0
+        jr c,.pull_send
+        inc c
+        ld a,PULL_AHEAD-1
+.pull_send:
+        ld (PullAhead),a
+        ld hl,PullReq
         ld a,#76
         call Proto_Send
 .pull_wait:
@@ -124,17 +161,12 @@ ServeFile:
         dec (hl)
         jr nz,.pull_try
         jp .invalid
-.pull_stale:
-        ld hl,PullTries                 ; запоздавший ответ на прежний запрос — ждать свой
-        dec (hl)
-        jr nz,.pull_wait
-        jp .invalid
 .pull_got:
         ld hl,(ProtoBuf)                ; F6 [seq, 1, смещение, число, данные]
         ld de,(PutBuf)
         or a
         sbc hl,de
-        jr nz,.pull_stale               ; чужой seq — ответ прежней операции
+        jr nz,.pull_wait                ; чужой seq — ответ прежней операции: ждать свой
         ld a,(ProtoBuf+2)
         cp 1
         jp nz,.invalid
@@ -142,8 +174,8 @@ ServeFile:
         ld de,(PullAt)
         or a
         sbc hl,de
-        jr c,.pull_stale                ; дубликат уже собранной порции
-        jp nz,.invalid
+        jr nz,.pull_wait                ; дубликат уже собранной порции либо порция за потерянной:
+                                        ; не дождёмся своей — переспросим с PullAt
         ld hl,(FileCount)               ; число — min(PIECE, сколько осталось)
         ld de,(PullAt)
         or a
@@ -170,31 +202,48 @@ ServeFile:
         or a
         sbc hl,de
         jp nz,.invalid
-        ld hl,PutBuf+9
+        ld a,RAW_PAGE                   ; страница сборки — в окно #C000 на время копии
+        call FastMap
+        ld hl,RAW_BUF
         ld de,(PullAt)
         add hl,de
         ex de,hl
         ld hl,ProtoBuf+7
         ld bc,(PullLen)
         ldir
+        ld a,FAST_PAGE
+        call FastMap
         ld hl,(PullAt)
         ld de,(PullLen)
         add hl,de
         ld (PullAt),hl
         jp .pull
 .pulled:
-        ld hl,PutBuf+9
+        ld hl,RAW_BUF
         ld (FileFx+8),hl
+        ld a,RAW_PAGE                   ; драйвер берёт данные прямо из страницы сборки
+        call FastMap
         ld a,2
         jr .transfer
 .read:
-        ld hl,PutBuf+9
+        call FileBig
+        ld hl,PutBuf+9                  ; короткий кусок — в буфер ответа 74,
+        ld a,FAST_PAGE
+        jr c,.read_to
+        ld hl,RAW_BUF                   ; длинный — в страницу порции DMA
+        ld a,RAW_PAGE
+.read_to:
         ld (FileFx+8),hl
+        call FastMap
         ld a,1
 .transfer:
         ld (FileFx+2),a
         ld hl,FileFx
         call FAT32_FILEX
+        push af
+        ld a,FAST_PAGE                  ; в окне снова страница с буфером ответа
+        call FastMap
+        pop af
         jp nz,.error
         ld hl,(FileFx+24)
         ld de,(FileCount)
@@ -203,9 +252,24 @@ ServeFile:
         jr nz,.invalid
         ld a,(FileOp)
         cp 1
-        jr nz,.sync
+        jr nz,.wrote
         ld (PutBuf+3),de
-        jr .ok
+        call FileBig
+        jr c,.ok
+        ld hl,(FileCount)
+        ld (Chunk),hl
+        ld hl,(PutBuf)
+        ld (RawSeq),hl
+        ld hl,0                         ; в отказе 74 данных нет
+        ld (PutBuf+3),hl
+        call RawSend
+        jr c,.invalid                   ; порцию не взяли: DOOM.ELF перейдёт на кадры
+        xor a
+        ret
+.wrote:
+        xor a                           ; место нашёл сам драйвер, его подсказка теперь верна:
+        ld (FhActive),a                 ; фоновый поиск (freehint.asm) больше не нужен
+        jr .sync
 .truncate:
         ld a,3
         ld (FileFx+2),a
@@ -257,12 +321,24 @@ ServeFile:
         call Proto_Send
         xor a
         ret
+; CF=0 — кусок (FileCount) больше, чем входит в один кадр. Портит HL, DE; A и BC сохраняет.
+FileBig:
+        ld hl,(FileCount)
+        ld de,FS_FRAME+1
+        or a
+        sbc hl,de
+        ret
 PIECE equ 248                           ; данных в одном F6 (кадр 255 байт)
 PULL_TRIES equ 3                        ; попыток на порцию
+PULL_AHEAD equ 8                        ; порций на один запрос: ~2 КБ, очередь ESP к Z80 — 4 КБ
+FS_FRAME equ 960                        ; данных в одном кадре 74 и в куске записи до 1.4.4
+FS_BLOCK equ 16384                      ; данных в одной операции записи: страница RAW_PAGE целиком
 PullAt: dw 0                            ; сколько байт блока уже собрано
 PullLen: dw 0
 PullTries: db 0
 PullReq: ds 4
+        db PULL_AHEAD
+PullAhead: db 0                         ; сколько порций ещё придёт без запроса
 FileOp: db 0
 FileCount: dw 0
 FileName: db 0

@@ -1,3 +1,13 @@
+; Быстрое чтение DOOM.ELF и WAD с карты.
+; Файл на карте FAT32 лежит «кластерами», и где лежит каждый, записано в таблице FAT. Читать
+; через драйвер FAT32 медленно: он каждый раз ищет следующий кластер. Здесь карта «сектор
+; файла → сектор карты» (LBA) строится один раз, а дальше секторы читаются прямо по ней.
+; Слишком раздробленный файл читается обычным путём (FILEX драйвера).
+; Целый сектор с начала читается сразу в приёмник, без копии через буфер сектора
+; (FastReadDirect) — так читаются порции WAD по 8 КБ (wadfast.asm). Буфер порции лежит в другой
+; странице ОЗУ того же окна #C000, что и эта карта, поэтому страницу приёмника (FastDestPage)
+; FastReadDirect ставит в окно только на время чтения сектора.
+;
 ; Read-only ELF/WAD extents, following R-Type VDAC2+'s rtype_loader.asm
 ; (Andrew Lazarev, MIT; licenses/R-Type-MIT.txt).
 ; FIND validates/selects the file once. Build its sector -> LBA map once,
@@ -5,7 +15,11 @@
 ; Saves still use FILEX. Oversized/highly fragmented files use FILEX too.
 ; Directory traversal is finished before its parent-frame RAM is reused.
 FastExtents equ #C400
-FastMaxExtents equ (#10000-FastExtents)/8
+; Страница #20 в окне #C000: #C000 — буфер сектора, #C200 — сектор FAT, #C400…#FBFF — эта карта
+; (1792 записи по 8 байт), #FC00 — буфер кадра PutBuf (doom.asm).
+FastMaxExtents equ (#FC00-FastExtents)/8
+FAST_PAGE       equ #20                 ; страница ОЗУ с картой: стоит в окне #C000 всегда,
+                                        ; кроме чтения сектора в приёмник другой страницы
 
 FastOpen:
         xor a
@@ -204,6 +218,38 @@ FastReadAt:
         rr l
         ld (FastSector),hl
 .loop:
+        ld hl,(FastByte)                ; целый сектор с начала — прямо в приёмник
+        ld a,h
+        or l
+        jr nz,.buffered
+        ld a,(FastDestPage)             ; приёмник в другой странице: и хвост короче сектора
+        or a                            ; читается целым сектором (место в буфере порции есть,
+        jr nz,.direct                   ; а копия через буфер сектора туда не дотянется)
+        ld hl,(FastRemaining)
+        ld de,512
+        or a
+        sbc hl,de
+        jr c,.buffered
+.direct:
+        call FastReadDirect
+        ret nz
+        ld hl,(FastDest)
+        ld de,512
+        add hl,de
+        ld (FastDest),hl
+        ld hl,(FastRemaining)
+        or a
+        sbc hl,de
+        jr c,.whole                     ; оставался хвост короче сектора — он уже прочитан
+        ld (FastRemaining),hl
+        ld a,h
+        or l
+        ret z
+        ld hl,(FastSector)
+        inc hl
+        ld (FastSector),hl
+        jr .loop
+.buffered:
         call FastReadSector
         ret nz
         ld hl,512
@@ -240,7 +286,83 @@ FastReadAt:
         ld hl,(FastSector)
         inc hl
         ld (FastSector),hl
-        jr .loop
+        jp .loop
+
+.whole:
+        xor a
+        ret
+
+; Сектор FastSector — прямо по адресу FastDest (не в ScanBuffer). Z — прочитан.
+; FastDestPage не 0 — приёмник лежит в этой странице ОЗУ: она встаёт в окно #C000 вместо страницы
+; с картой только на время чтения сектора (LBA к этому времени уже найден и лежит в ScanLba).
+FastReadDirect:
+        xor a
+        ld (FastCacheValid),a           ; ScanBuffer не тронут, но его сектор — уже не «последний»
+        call FastLookup
+        ret nz
+        ld a,(FastDestPage)
+        or a
+        call nz,FastMap
+        ld bc,(FastDest)
+        call ScanReadLba
+        push af
+        ld a,FAST_PAGE
+        call FastMap
+        pop af
+        ret nz
+        xor a
+        ret
+
+; Страница A — в окно #C000. Сохраняет всё, кроме A и флагов.
+FastMap:
+        push bc
+        ld bc,#13AF
+        out (c),a
+        pop bc
+        ret
+
+; LBA сектора FastSector — в ScanLba по карте. Z — найден.
+FastLookup:
+        ld hl,0
+.find:
+        ld de,(FastCount)
+        push hl
+        or a
+        sbc hl,de
+        pop hl
+        jp nc,FastBad
+        call FastAddress
+        push hl
+        ld hl,(FastSector)
+        ld e,(ix+0)
+        ld d,(ix+1)
+        or a
+        sbc hl,de
+        jr c,.next
+        ld e,(ix+2)
+        ld d,(ix+3)
+        push hl
+        or a
+        sbc hl,de
+        pop hl
+        jr nc,.next
+        ld e,(ix+4)
+        ld d,(ix+5)
+        add hl,de
+        ld (ScanLba),hl
+        ld l,(ix+6)
+        ld h,(ix+7)
+        jr nc,.lba
+        inc hl
+.lba:
+        ld (ScanLba+2),hl
+        pop hl
+        xor a
+        ret
+.next:
+        pop hl
+        inc hl
+        jr .find
 
 ; R-Type's ReadFileSector lookup, plus a last-sector cache for unaligned
 ; 1016-byte protocol chunks that overlap a physical sector.
@@ -309,6 +431,7 @@ FastError:
         or a
         ret
 FastEnabled: db 0
+FastDestPage: db 0                      ; страница приёмника FastReadDirect; 0 — та же, где карта
 FastCacheValid: db 0
 FastCount: dw 0
 FastSector: dw 0

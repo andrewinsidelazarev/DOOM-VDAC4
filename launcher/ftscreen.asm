@@ -16,7 +16,7 @@
 ; FtTick — кадр экрана, не чаще раза в 2 кадра FT812 (REG_FRAMES — часы анимации): его зовут
 ; ожидания загрузчика (Proto_WaitCmd, кольцо сопроцессора). FtProgress — цель полосы (шаги
 ; загрузчика, передача ELF); полоса идёт к ней плавно, как у DOOM.ELF. FtHandover — перед
-; запуском DOOM.ELF: картинка распакована и проявилась, полоса дошла; метка FT_MARK в RAM_G —
+; командой 70 после проверки кэша WAD: метка FT_MARK в RAM_G —
 ; картинка уже там, полоса — FtShown точек. DOOM.ELF показывает ту же картинку без распаковки и
 ; ведёт полосу дальше. FT812 не ответил (нет ядра FT812) — экрана нет, загрузка идёт как раньше.
 ; SPDX-License-Identifier: GPL-2.0-or-later
@@ -338,7 +338,7 @@ FtModeTab:
         dw #2070,1                      ; REG_PCLK
         dw 0
 
-; --- шрифты ПЗУ: ширины символов 26, 27, 29 (как load_fonts у DOOM.ELF) ---------------------
+; --- шрифты ПЗУ: 26, 27, 29. Шаги символов шрифта 30 уже в FtW30 --------------------------
 FtLoadFonts:
         ld a,#2F                        ; ROM_FONTROOT #2FFFFC
         ld de,#FFFC
@@ -369,7 +369,7 @@ FtLoadFonts:
         ld (FtRoot+2),a
         ld ix,FtFontTab
         ld hl,FtW
-        ld b,3
+        ld b,(FtFontTabEnd-FtFontTab)/2
 .font:
         push bc
         push hl
@@ -419,6 +419,7 @@ FtLoadFonts:
         ret
 FtFontTab:
         dw 148 * (26 - 16), 148 * (27 - 16), 148 * (29 - 16)
+FtFontTabEnd:
 
 ; --- картинка: CMD_LOADIMAGE через REG_CMDB_WRITE --------------------------------------------
 ; Поток — в REG_CMDB_WRITE (ядро кладёт каждые 4 байта словом в кольцо RAM_CMD и двигает
@@ -689,6 +690,18 @@ FtBuildDl:
         ld b,9
         call FtPutN
 .bar:
+        ld a,(FtFontOk)
+        or a
+        jr z,.normal
+        ld a,(FtMenu)
+        or a
+        jp nz,FtDialog
+        ld hl,(FtStatusPtr)
+        ld de,FtStatus
+        or a
+        sbc hl,de
+        jp nz,FtDialog
+.normal:
         ld hl,FtTplBar
         ld b,11
         call FtPutN
@@ -724,15 +737,9 @@ FtBuildDl:
         call FtPutN
         ld a,(FtFontOk)
         or a
-        jr z,.tail
-        ld a,(FtMenu)
-        or a
-        jr nz,.menu
+        jr z,FtEndList
         call FtPutTexts
-        jr .tail
-.menu:
-        call FtPutMenu
-.tail:
+FtEndList:
         ld hl,FtTplTail
         ld b,2
         jp FtPutN
@@ -951,12 +958,55 @@ FtPutGlow:
         ld de,(BAR_Y0 + BAR_Y1) / 2
         jp FtPutV
 
-; Меню выбора игры (wadmenu.asm) вместо строк этапа и процентов: пункты «n НАЗВАНИЕ» в строку
-; над полосой шрифтом 27, выделенный — цветом процентов; под полосой — подсказка шрифтом 26.
-MENU_GAP        EQU 40                  ; точек между пунктами
+; Центральные диалоги. Шрифт 30 — 36 точек, 27 — 20.
+PANEL_CX        EQU 512
+PANEL_CY        EQU 384
+PANEL_X0        EQU PANEL_CX - 298 + 6  ; вершины RECTS с учётом радиуса 6
+PANEL_X1        EQU PANEL_CX + 298 - 6
+PANEL_Y0        EQU PANEL_CY - 122 + 6
+PANEL_Y1        EQU PANEL_CY + 122 - 6
+MENU_STEP       EQU 42
+FtDialog:
+        ld hl,FtPanel
+        ld b,(FtPanelEnd-FtPanel)/4
+        call FtPutN
+        ld a,(FtMenu)
+        or a
+        jr nz,FtPutMenu
+        ld hl,(FtStatusPtr)
+        ld bc,FtRgbWhite
+        ld de,PANEL_CY - 48
+        call FtCenter
+        ld hl,(FtStatusPtr)
+        ld de,CacheInstalling
+        or a
+        sbc hl,de
+        push af
+        ld hl,(FtFooter)
+        ld de,PANEL_CY + 12
+        ld bc,FtRgbPct
+        call FtCenter
+        pop af
+        jp nz,FtEndList
+        call FtPercent
+        ld hl,FtPct
+        ld de,PANEL_CY + 58
+        ld bc,FtRgbWhite
+        call FtCenter
+        jp FtEndList
+
 FtPutMenu:
-        ld hl,BAR_X0
-        ld (FtMenuX),hl
+        ld hl,FtMenuTitle
+        ld de,PANEL_CY - 104
+        ld bc,FtRgbStatus
+        call FtCenterSmall
+        ld hl,PANEL_CY - 18 - MENU_STEP/2  ; два пункта
+        ld a,(MenuCount)
+        cp 3
+        jr nz,.start
+        ld hl,PANEL_CY - 18 - MENU_STEP    ; три пункта
+.start:
+        ld (FtMenuY),hl
         xor a
         ld (FtMenuI),a
 .item:
@@ -974,7 +1024,7 @@ FtPutMenu:
         inc hl
         ld e,(hl)
         inc hl
-        ld d,(hl)                       ; DE — подпись
+        ld d,(hl)
         ld hl,FtMenuStr
         ld a,(FtMenuI)
         add a,'1'
@@ -990,49 +1040,96 @@ FtPutMenu:
         inc de
         or a
         jr nz,.copy
-        ld hl,FtMenuStr
-        ld (FtTStr),hl
-        ld bc,FtRgbStatus
+        ld bc,FtRgbWhite
         ld a,(FtMenuI)
         ld hl,MenuSel
         cp (hl)
         jr nz,.color
         ld bc,FtRgbPct
 .color:
-        ld a,1
-        ld hl,(FtMenuX)
-        ld de,TEXT_Y
-        call FtTextSh
-        ld a,1
-        call FtTextW
-        ld de,(FtMenuX)
+        ld hl,FtMenuStr
+        ld de,(FtMenuY)
+        call FtCenter
+        ld hl,(FtMenuY)
+        ld de,MENU_STEP
         add hl,de
-        ld de,MENU_GAP
-        add hl,de
-        ld (FtMenuX),hl
+        ld (FtMenuY),hl
         ld hl,FtMenuI
         inc (hl)
         jr .item
 .hint:
         ld hl,FtMenuHint
+        ld de,PANEL_CY + 84
+        ld bc,FtRgbWhite
+        call FtCenterSmall
+        jp FtEndList
+FtCenterSmall:
+        ld a,1
+        jr FtCentered
+FtCenter:
+        ld a,3
+FtCentered:
         ld (FtTStr),hl
-        xor a
-        ld hl,BAR_X0
-        ld de,FOOT_Y
-        ld bc,FtRgbFoot
+        push de
+        push bc
+        call FtTextW
+        ex de,hl
+        ld hl,1024
+        or a
+        sbc hl,de
+        srl h
+        rr l
+        pop bc
+        pop de
+        ld a,(FtTFont)
         jp FtTextSh
-FtMenuHint:
-        db "Choose the game: number or arrows, Enter to start",0
+
+; Мягкая тень FT812: у всех слоёв смещение (+10,+12), к краю меньше альфа.
+        MACRO PANEL_SHADOW radius, opacity
+        dd #0E000000 | ((radius) * 16)
+        dd #10000000 | (opacity)
+        DL_V PANEL_X0 + 10, PANEL_Y0 + 12
+        DL_V PANEL_X1 + 10, PANEL_Y1 + 12
+        ENDM
+
+FtPanel:
+        dd #1F000009                    ; BEGIN RECTS
+        dd #04000000                    ; COLOR_RGB 0, 0, 0
+        PANEL_SHADOW 12, 36
+        PANEL_SHADOW 9, 73
+        PANEL_SHADOW 6, 114
+        PANEL_SHADOW 3, 126
+        dd #100000FF                    ; окно и текст непрозрачны
+        dd #0E000060                    ; LINE_WIDTH 6
+        dd #04A63810
+        DL_V PANEL_X0, PANEL_Y0
+        DL_V PANEL_X1, PANEL_Y1
+        dd #040E0908
+        DL_V PANEL_X0 + 2, PANEL_Y0 + 2
+        DL_V PANEL_X1 - 2, PANEL_Y1 - 2
+        dd #0E000020
+        dd #04FF9A3C
+        DL_V PANEL_CX - 45, PANEL_Y0
+        DL_V PANEL_CX + 45, PANEL_Y0 + 1
+        dd #21000000
+        dd #1F000001                    ; BEGIN BITMAPS
+FtPanelEnd:
+FtRgbWhite: db #ED, #F6, #FF
+FtMenuTitle: db "CHOOSE GAME",0
+FtMenuHint: db "Press a number or use arrows and Enter",0
 
 ; Строки: этап (слева), проценты (справа), WAD (под полосой) — с тенью.
 FtPutTexts:
-        ld hl,FtStatus
+        ld hl,(FtStatusPtr)
         ld (FtTStr),hl
         ld a,1                          ; шрифт 27
         ld hl,BAR_X0
         ld de,TEXT_Y
         ld bc,FtRgbStatus
         call FtTextSh
+        call FtPercent
+        jr FtBottomPct
+FtPercent:
         ; проценты: p = заливка · 100 / FILL_W (как pm / 10 у DOOM.ELF)
         ld de,(FtShown)
         ld a,50
@@ -1078,6 +1175,8 @@ FtPutTexts:
         ld (hl),0
         ld hl,FtPct
         ld (FtTStr),hl
+        ret
+FtBottomPct:
         ld a,2                          ; ширина строки шрифтом 29
         call FtTextW
         ld de,BAR_X1
@@ -1099,7 +1198,7 @@ FtPutTexts:
         ld bc,FtRgbFoot
         ; FtTextSh
 
-; Строка с тенью (на 2 точки вправо и вниз): A — шрифт 0…2, HL — x, DE — y, BC — цвет
+; Строка с тенью (на 2 точки вправо и вниз): A — шрифт 0…3, HL — x, DE — y, BC — цвет
 ; (3 байта: B, G, R), FtTStr — строка.
 FtTextSh:
         ld (FtTFont),a
@@ -1214,7 +1313,7 @@ FtTextW:
         ld hl,(FtTCx)
         ret
 
-; Перед запуском DOOM.ELF: картинка распакована и проявилась, полоса дошла (~5 с); метка.
+; Перед командой 70 для DOOM.ELF: картинка распакована, полоса дошла, ставим метку.
 FtHandover:
         ld a,(FtOk)
         or a
@@ -1389,7 +1488,7 @@ FtPicHead:
         dd FT_PIC
         dd 2                            ; OPT_NODL
 FtHandles:
-        db 26, 27, 29
+        db 26, 27, 29, 30
 FtRgbStatus:
         db #C0, #D2, #E0                ; #E0D2C0
 FtRgbPct:
@@ -1398,6 +1497,7 @@ FtRgbFoot:
         db #78, #82, #8C                ; #8C8278
 FtStatus:
         db "Starting DOOM",0            ; первая строка этапа DOOM.ELF
+FtStatusPtr: dw FtStatus
 ; метка FT_MARK: «VDLP», точек полосы, 0, слово картинки по #0C0000, 0
 FtMark:
         db "VDLP"
@@ -1424,7 +1524,7 @@ FtPicF0:   dw 0                         ; кадр, когда картинка 
 FtFooter:  dw 0                         ; строка WAD (0 — нет)
 FtMenu:    db 0                         ; меню выбора игры вместо строк этапа (wadmenu.asm)
 FtMenuI:   db 0
-FtMenuX:   dw 0
+FtMenuY:   dw 0
 FtMenuStr: ds 20                        ; «n НАЗВАНИЕ»
 FtX1:      dw 0
 FtBx:      dw 0
@@ -1442,4 +1542,14 @@ FtRoot:    ds 3
 FtBuf:     ds 4
 FtPct:     ds 6
 FtW:       ds 3 * 128                   ; ширины символов шрифтов 26, 27, 29
+; Шаги ASCII штатного шрифта FT812 №30. Одна таблица для центрирования,
+; текста и тени, без чтения по SPI. В «Install» от I до n ровно 9 точек.
+FtW30:     ds 32
+        db  8, 9,12,19,18,23,19, 7,11,10,14,17, 7,15, 8,13  ; #20-#2F
+        db 17,17,17,17,17,17,17,17,17,17, 7, 8,16,18,16,15  ; #30-#3F
+        db 28,20,19,20,22,16,17,22,23, 9,17,19,17,26,23,22  ; #40-#4F
+        db 19,22,19,20,19,21,20,27,20,19,18, 9,13, 9,13,16  ; #50-#5F
+        db 10,17,17,16,17,16,12,18,17, 7, 8,16, 7,27,17,17  ; #60-#6F
+        db 17,17,11,17,11,17,16,23,16,16,15,11, 7,10,21, 8  ; #70-#7F
+        ASSERT $ - FtW == 4 * 128
 FtDl:      ds 2048                      ; с меню выбора игры лист длиннее 256 слов

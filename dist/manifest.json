@@ -1,10 +1,10 @@
 {
   "_DOOM.SPG": {
-    "bytes": 247296,
-    "sha256": "ba973b20dfa75cbbfb7026c706df0438257a6b49070907c8af42c408a2b60b0b"
+    "bytes": 238592,
+    "sha256": "333d9d105ec5787b537ce3a626e1500e68cc8687ef4c6f60eee922343d456807"
   },
   "DOOM.ELF": {
-    "bytes": 371812,
-    "sha256": "a7fa833c55f0640e117c6046c13b25cd04addd60fe0205eb0f50865199d07fbd"
+    "bytes": 382396,
+    "sha256": "dce200de6edd77176c059a84b5710b89bb634c7206ccb520f6a5225528709849"
   }
 }

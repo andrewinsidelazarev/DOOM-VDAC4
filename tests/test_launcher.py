@@ -12,6 +12,7 @@ from test_sdzc import Card,ZController
 BOARD=Path(os.environ.get('VDAC4_ROOT',r'E:\zx\Tang Nano 20k VDAC\VDAC4'))
 sys.path.insert(0,str(BOARD/'ESP32 S3 Zero N8R8/Network/tests'))
 from test_spi_link_z80 import SpiLinkMixin, frame as wire_frame
+from spi_link_model import LinkCore
 def frame(c,p):
     # Кадр к Z80 — не больше 256 байт payload: аппаратная очередь ZiFi (NET_CHUNK у ZiFi SPG).
     # DOOM 0.1.8 отдавал данные записи одним F6 на 965 байт — на плате он терялся целиком.
@@ -142,20 +143,31 @@ class Esp:
             self.data+=p[4:];return frame(0xEA,b'\1'+struct.pack('<I',len(self.data)))
         if c==0x6B:self.committed=True;return frame(0xEB,b'\1')
         if c==0x6C:assert p==b'DOOM.ELF\0';self.started=True;return frame(0xEC,b'\0')
+        if c==0x77:
+            assert self.started and p[:6]==b'W?'+struct.pack('<I',len(WAD)),p
+            assert p[6:] in (b'DOOM.WAD\0',b'DOOM1.WAD\0',b'DOOM2.WAD\0')
+            return frame(0xF7,b'\0\0')  # без флешки
         if c==0x70:
             assert p==struct.pack('<I',len(WAD))+self.wad_name.encode()+b'\0',p
             return frame(0xF0,b'\1')+self.next_request()
         if c==0x76:
-            # 76 [seq, смещение] -> F6 [seq, 1, смещение, число, данные], порция до PIECE байт
+            # 76 [seq, смещение] -> F6 [seq, 1, смещение, число, данные], порция до PIECE байт;
+            # 76 [seq, смещение, порций] -> столько F6 подряд — только для кусков больше 960 (1.4.4)
             seq=p[:2] if len(p)>=2 else bytes(2)
             reject=frame(0xF6,seq+bytes(5))
-            if len(p)!=4 or struct.unpack('<H',p[:2])[0]!=self.seq or self.write_data is None:return reject
+            if len(p) not in (4,5) or struct.unpack('<H',p[:2])[0]!=self.seq or self.write_data is None:return reject
             at=struct.unpack('<H',p[2:4])[0]
             if at>=len(self.write_data) or at>self.write_sent:return reject
-            assert len(self.write_data)<=960
-            piece=self.write_data[at:at+PIECE];self.pulls.append((self.seq,at,len(piece)))
-            self.write_sent=max(self.write_sent,at+len(piece))
-            return frame(0xF6,seq+b'\1'+struct.pack('<HH',at,len(piece))+piece)
+            assert (len(p)==5)==(len(self.write_data)>960) and len(self.write_data)<=16384
+            assert len(p)==4 or 1<=p[4]<=8
+            out=b''
+            for _ in range(p[4] if len(p)==5 else 1):
+                piece=self.write_data[at:at+PIECE]
+                if not piece:break
+                self.pulls.append((self.seq,at,len(piece)))
+                at+=len(piece);self.write_sent=max(self.write_sent,at)
+                out+=frame(0xF6,seq+b'\1'+struct.pack('<HH',at-len(piece),len(piece))+piece)
+            return out
         if c in (0x71,0x74):
             assert struct.unpack('<H',p[:2])[0]==self.seq
             kind,value=self.expected
@@ -181,6 +193,37 @@ class Esp:
             self.ps2+=p[4:];return frame(0xF5,b'\1')
         if c==0x73:return frame(0xF3,b'\2\1'+bytes(4))
         raise AssertionError(hex(c))
+
+def xor8(data):
+    x=0
+    for b in data:x^=b
+    return x
+
+class FastEsp(Esp):
+    """Как DOOM.ELF 1.4: ответ 71 принимает и кадром [номер][длина][данные], и порцией DMA
+    [номер][длина+#8000][XOR][данные]. forms — каким пришёл каждый ответ, sectors — сколько
+    секторов карты прочитано на него."""
+    def __init__(self,*a,**k):
+        super().__init__(*a,**k);self.forms=[];self.sectors=[];self.before=None
+    def next_request(self):
+        machine=getattr(self,'machine',None)
+        if machine:self.before=machine.reads
+        return super().next_request()
+    def __call__(self,c,p):
+        if c==0x71:
+            seq,field=struct.unpack('<HH',p[:4]);value=self.expected[1]
+            assert seq==self.seq
+            if field&0x8000:
+                assert field&0x7FFF==len(value) and len(p)==5+len(value) and p[5:]==value,(field,len(p),len(value))
+                assert p[4]==xor8(value)
+                self.forms.append('portion')
+            else:
+                assert p[2:]==struct.pack('<H',len(value))+value,(field,len(p),len(value))
+                self.forms.append('frame')
+            if self.before is not None:self.sectors.append(self.machine.reads-self.before)
+            self.answers.append(p)
+            return frame(0xF1,b'\1')+self.next_request()
+        return super().__call__(c,p)
 
 class Ft812:
     """FT812 за SPI Evo (выбор 7 на #77) для экрана загрузки (launcher/ftscreen.asm): команды хоста
@@ -264,6 +307,10 @@ def dl_text(dl,handle):
 
 class Machine(SpiLinkMixin):
     PLUGIN_PAGE=None
+    # Команды приложения, которым DOOM.ELF разрешил порции DMA (link_media): None — не разрешал
+    # (DOOM.ELF до 1.4), (0x71,0x71) — куски WAD. Очередь «от Z80» тогда — как в прошивке (16 КБ):
+    # в 4 КБ модели по умолчанию порция 8 КБ не войдёт.
+    MEDIA=None
     def __init__(self,disk,app,launcher='doom_z80'):
         self.disk=disk;self.machine=z80.Z80Machine();self.memory=self.machine.memory
         self.symbols=symbols(ROOT/f'build/{launcher}.sym')
@@ -273,7 +320,8 @@ class Machine(SpiLinkMixin):
         for pc in (INIT,READ,WRITE,SYNC,self.symbols['Halt']):self.machine.set_breakpoint(pc)
         self.machine.set_input_callback(self.port_in);self.machine.set_output_callback(self.port_out)
         self.rx=bytearray();self.tx=bytearray();self.rx_polls=0;self.esp=None;self.vconfig=[];self.border=[];self.writes=0
-        self.attach_link();self.app=app;self.fail_writes=False
+        self.attach_link(LinkCore(from_capacity=16384) if self.MEDIA else None);self.app=app;self.fail_writes=False
+        if self.MEDIA:self.link.core.app_media=self.MEDIA
         self.spi_select=3;self.boot_trace=[];self.reads=0;self.read_lbas=set()
         self.path_writes=0                       # записи на карту на этапе 5 (поиск): должно быть 0
         # Клавиатура — очередь скан-кодов PS/2 AVR Evo через регистры Gluk: #EFF7 = #80 открывает их,
@@ -298,7 +346,9 @@ class Machine(SpiLinkMixin):
                     super().port_out(port,3);return
             if port&255==0x57 and self.spi_select==7:
                 self.ft_miso=self.ft.exchange(value);return
-            if port==0x13AF:self.map3(value)
+            if port==0x13AF:
+                self.map3(value)
+                self.ports.write(port,value)    # окно #C000 — и модели DMA: она читает страницу по номеру
             elif port==0x00AF:self.vconfig.append(value)
             elif port==0x27AF and value==0x84:pass # diagnostic RAM -> CRAM palette
             elif port&255==0xFE:self.border.append(value&7)
@@ -350,6 +400,10 @@ class Machine(SpiLinkMixin):
             m.pc=int.from_bytes(self.memory[m.sp:m.sp+2],'little');m.sp+=2
         raise AssertionError(('timeout',hex(m.pc),self.rx_polls))
 
+class FastMachine(Machine):
+    """Плата с прошивкой 0.1.121+ и DOOM.ELF 1.4: команда 71 принимает порции DMA."""
+    MEDIA=(0x71,0x71)
+
 def add_wad(disk,folder,name):
     # Ещё один IWAD в каталоге игры — на тех же кластерах, что DOOM1.WAD (данные те же).
     sector=disk.data_start+(folder-2)*disk.spc;raw=bytearray(disk.read(sector))
@@ -369,6 +423,171 @@ class MenuMachine(Machine):
         return super().port_in(port)
 
 class LauncherTest(unittest.TestCase):
+    def assert_centered(self,m,dl,ys):
+        self.assertLessEqual(len(dl)*4,2048)
+        self.assertNotIn(0x04781A08,dl)  # обычная полоса скрыта, пока ждём ответа
+        # Прямоугольники FT812 до рамки — полупрозрачная тень вправо и вниз.
+        def xy(w):
+            self.assertEqual(w>>30,1)
+            return (w>>19)&2047,(w>>4)&2047
+        edge=dl.index(0x04A63810)
+        self.assertEqual(list(dl[edge-2:edge]),[0x100000FF,0x0E000060])
+        self.assertEqual([xy(w) for w in dl[edge+1:edge+3]],[(220,268),(804,500)])
+        start=dl.index(0x1F000009)+1
+        self.assertEqual(dl[start],0x04000000)
+        shadow=dl[start+1:edge-2]
+        self.assertEqual(len(shadow),16)
+        for i in range(0,len(shadow),4):
+            width,alpha,p0,p1=shadow[i:i+4]
+            self.assertEqual(width>>24,0x0E)
+            self.assertTrue(0x10000000<alpha<0x100000FF)
+            self.assertEqual((xy(p0),xy(p1)),((230,280),(814,512)))
+        rows=[]
+        for i,w in enumerate(dl):
+            if w==0x0500001E and dl[i-1]==0x100000FF:
+                xs=[]
+                for j in range(i+1,len(dl),2):
+                    if dl[j]>>24!=6:break
+                    pos=dl[j+1]
+                    xs.append((pos>>19)&2047)
+                rows.append((dl[i+2]>>4)&2047)
+                last=dl[i+1+2*(len(xs)-1)]&127
+                width=m.memory[m.symbols['FtW30']+last]
+                self.assertLessEqual(abs(xs[0]+xs[-1]+width-1024),1)
+        self.assertEqual(rows,ys)
+    def run_usb(self,mode,keys=b'',multi=False,ft=True,drop_ack=False,hits=(),pick=0,fast=False):
+        # fast: DOOM.ELF 1.4 — куски WAD идут порциями DMA до 8192 байт (launcher/wadfast.asm)
+        piece=8192 if fast else 1016
+        question='InstallWADtoFlashdrivecache?(Y/N)'
+        disk,folder=disk_image()
+        data={'DOOM1.WAD':WAD}
+        if multi:
+            # Separate FAT chains, lengths and contents catch stale FastOpen mappings.
+            other=bytes((i*73+17)&255 for i in range(7237))
+            data['DOOM2.WAD']=other
+            lba=disk.data_start+(folder-2)*disk.spc
+            raw=bytearray(disk.read(lba))
+            raw[64:96]=entry('DOOM2.WAD',401,len(other))
+            disk.write(lba,bytes(raw))
+            for i in range(0,len(other),512):
+                c=401+i//512
+                disk.set_fat(c,c+1 if i+512<len(other) else 0x0FFFFFFF)
+                disk.write(disk.data_start+c-2,other[i:i+512].ljust(512,b'\0'))
+        missing=[name for name in data if name not in hits]
+        want=list(data)[pick]
+        class UsbMachine(MenuMachine):
+            MEDIA=(0x71,0x71) if fast else None
+            def port_in(self,port):
+                if port==0xBFF7 and self.answer and self.ft.dls and question in dl_text(self.ft.dls[-1],30):
+                    self.ps2_queue+=self.answer;self.answer=b''
+                return super().port_in(port)
+        class UsbEsp(Esp):
+            copying=False;configured=False
+            def __call__(self,c,p):
+                if c==0x77:
+                    assert not self.machine.ft.marked
+                    assert not self.machine.memory[self.machine.symbols['FtMenu']]
+                    if p:
+                        self.name=p[6:-1].decode()
+                        buf=data[self.name]
+                        assert p[2:]==struct.pack('<I',len(buf))+self.name.encode()+b'\0'
+                        if p[:2]==b'W?':
+                            self.checked.append(self.name)
+                            if mode=='old':return frame(0xEE,b'unsupported:77\0')
+                            if mode=='absent':return frame(0xF7,bytes(2))
+                            if self.name in hits:
+                                self.plan=[(0xE4,struct.pack('<IH',0,512),('wad',buf[:512]))]
+                                return frame(0xF7,bytes([1,0]))+self.next_request()
+                            return frame(0xF7,bytes([1,0]))
+                        assert p[:2]==b'WY' and mode in ('install','failure')
+                        assert self.checked==list(data) and self.name in missing and self.name not in self.copied
+                        self.copying=True;self.polls=0;self.copied[self.name]=bytearray()
+                        self.plan=[(0xE4,struct.pack('<IH',at,len(buf[at:at+piece])),('wad',buf[at:at+piece]))
+                                   for at in range(0,len(buf),piece)]
+                        ack=b'' if drop_ack else frame(0xF7,bytes([5,0]))
+                        return ack+self.next_request()
+                    if self.copying:
+                        self.polls+=1
+                        if self.plan or self.polls<6:return frame(0xF7,bytes([5,min(self.polls*16,99)]))
+                        self.copying=False
+                        return frame(0xF7,bytes([4 if mode=='failure' else 3,100]))
+                    return frame(0xF7,bytes([3 if self.name in hits else 2,0]))
+                if c==0x71 and not self.configured:
+                    seq,count=struct.unpack('<HH',p[:4])
+                    # порция DMA: [номер][длина+#8000][XOR][данные]; кадр: [номер][длина][данные]
+                    body=p[5:] if count&0x8000 else p[4:]
+                    self.forms.append('portion' if count&0x8000 else 'frame')
+                    assert seq==self.seq and count&0x7FFF==len(body) and body==self.expected[1]
+                    if count&0x8000:assert p[4]==xor8(body)
+                    if self.copying:self.copied[self.name].extend(body)
+                    return frame(0xF1,b'\1')+(self.next_request() if self.plan else b'')
+                if c==0x70:
+                    assert p==struct.pack('<I',len(data[want]))+want.encode()+b'\0'
+                    self.configured=True
+                    self.plan=[(0xE4,struct.pack('<IH',123,512),('wad',data[want][123:635]))]
+                    return frame(0xF0,b'\1')+self.next_request()
+                return super().__call__(c,p)
+        esp=UsbEsp(cached=True);esp.checked=[];esp.copied={};esp.forms=[]
+        m=UsbMachine(disk,esp,keys=bytes([0x1E if pick else 0x16]) if multi else b'')
+        m.answer=keys;m.ft.answer=ft;esp.machine=m;m.step_limit=4000;m.run()
+        self.assertTrue(esp.done and esp.configured)
+        self.assertEqual(m.writes,0)
+        self.assertEqual(esp.checked,list(data)[:1] if mode in ('old','absent') else list(data))
+        expected=missing if mode in ('install','failure') else []
+        self.assertEqual(esp.copied,{k:data[k] for k in expected})
+        prompts=[dl for dl in m.ft.dls if question in dl_text(dl,30)]
+        self.assertEqual(bool(prompts),ft and mode not in ('old','absent','hit'))
+        if prompts:
+            self.assertEqual(dl_text(prompts[0],30),[question]*2+[','.join(missing)]*2)
+            self.assert_centered(m,prompts[0],[336,396])
+        installing=[dl for dl in m.ft.dls if 'InstallingWADtoFlashdrivecache' in dl_text(dl,30)]
+        if multi and ft:
+            menu=self.menu_lines(m)[0]
+            self.assertTrue(all(m.ft.dls.index(dl)<m.ft.dls.index(menu) for dl in prompts+installing))
+        if expected:
+            for name in expected:
+                frames=[dl for dl in installing if name in dl_text(dl,30)]
+                self.assertTrue(frames)
+                self.assert_centered(m,frames[0],[336,396,442])
+                if mode=='install':self.assertEqual(dl_text(frames[-1],30)[-1],'100%')
+            self.assertEqual(any('USBcachefailed.LoadingfromSD' in dl_text(dl,30) for dl in m.ft.dls),mode=='failure')
+        self.assertFalse(esp.ps2)
+        # с границы сектора кусок идёт порцией, только если DOOM.ELF её разрешил
+        if mode=='install':self.assertEqual(set(esp.forms[:len(esp.forms)-1]),{'portion' if fast else 'frame'})
+        return m
+    def test_usb_install_both_before_menu(self):
+        self.run_usb('install',bytes([0x35,0xF0,0x35]),multi=True)
+    def test_usb_install_by_dma_portions(self):
+        self.run_usb('install',bytes([0x35,0xF0,0x35]),multi=True,fast=True)
+    def test_install_spacing_on_screen_and_shadow(self):
+        # Эмулируем сбой чтения шага I (получили ширину соседней H).
+        read=Ft812.font_byte
+        def faulty(ft,a):
+            if a==ft.FONT_ROOT+148*(30-16)+ord('I'):return 23
+            return read(ft,a)
+        with patch.object(Ft812,'font_byte',faulty):
+            m=self.run_usb('install',b'5',multi=True)
+        for prefix,x in [('InstallWADto',239),('InstallingWADto',268)]:
+            dl=next(dl for dl in m.ft.dls if any(t.startswith(prefix) for t in dl_text(dl,30)))
+            starts=[i for i,w in enumerate(dl) if w==0x0500001E][:2]
+            for start,offset in zip(starts,[2,0]):
+                xs=[dl[start+k]>>19&2047 for k in range(2,16,2)]
+                self.assertEqual(xs,[x+offset+d for d in (0,9,26,43,54,71,78)])
+    def test_usb_only_missing_before_menu(self):
+        for hit in ('DOOM1.WAD','DOOM2.WAD'):
+            self.run_usb('install',b'5',multi=True,hits=[hit],pick=1)
+    def test_usb_lost_install_ack_only_retries_status(self):
+        self.run_usb('install',bytes([0x35]),drop_ack=True)
+    def test_usb_decline_ignores_releases_and_enter(self):
+        self.run_usb('decline',bytes([0xF0,0x35,0x5A,0x31,0xF0,0x31]),multi=True,pick=1)
+        self.run_usb('decline',bytes([0x76]))
+    def test_usb_no_prompt_when_unavailable_or_cached(self):
+        for mode in ('absent','hit','old'):
+            with self.subTest(mode=mode):self.run_usb(mode,multi=True,hits=['DOOM1.WAD','DOOM2.WAD'])
+        self.run_usb('decline',ft=False)
+    def test_usb_write_failure_uses_sd(self):
+        self.run_usb('failure',bytes([0x35]))
+
     def seed_file(self,disk,name,data):
         esp=Esp(cached=True)
         temp='TEMP.CFG' if name.endswith('.CFG') else 'TEMP.DSG'
@@ -419,6 +638,90 @@ class LauncherTest(unittest.TestCase):
         m=Machine(disk,esp);m.run();self.assertTrue(esp.done)
         self.assertTrue(esp.dropped and esp.duplicated)
         self.assertEqual(disk.contents('DEFAULT.CFG',folder),data+old[960:])
+
+    def big_save(self,data,esp_class=Esp,spc=8,**plan_errors):
+        # Сохранение кусками по 16 КБ (DOOM.ELF 1.4.4): TEMP.DSG создать, записать, sync, заменить.
+        disk,folder=disk_image(spc=spc);esp=esp_class(cached=True)
+        esp.plan=[(0xE5,fs(2),('ok',None))]
+        esp.plan+=[(0xE5,fs(3,offset=a,data=data[a:a+16384]),(plan_errors.get('write','ok'),None)) for a in range(0,len(data),16384)]
+        if not plan_errors:esp.plan+=[(0xE5,fs(6),('ok',None)),(0xE5,fs(4,other='D1SAVE0.DSG'),('ok',None))]
+        return disk,esp
+
+    def read_back(self,disk,name,data):
+        esp=Esp(cached=True)
+        esp.plan=[(0xE5,fs(0,name),('stat',len(data)))]
+        esp.plan+=[(0xE5,fs(1,name,offset=a,length=len(data[a:a+960])),('data',data[a:a+960])) for a in range(0,len(data),960)]
+        m=Machine(disk,esp);m.run();self.assertTrue(esp.done)
+
+    def test_save_in_big_blocks(self):
+        for size in (961,16384,17000,40001):
+            with self.subTest(size=size):
+                data=bytes((i*29+i//256+5)&255 for i in range(size))
+                disk,esp=self.big_save(data);m=Machine(disk,esp);m.run()
+                self.assertTrue(esp.done);self.assertEqual(m.page3,0x20)
+                self.assertEqual(pulled_blocks(esp),[len(data[a:a+16384]) for a in range(0,size,16384)])
+                self.assertEqual(len(esp.pulls),sum((len(data[a:a+16384])+PIECE-1)//PIECE for a in range(0,size,16384)))
+                # данные ложатся на карту сектор за сектором, без перезаписей на каждый килобайт
+                self.assertLess(m.writes,size//512+25,m.writes)
+                self.read_back(disk,'D1SAVE0.DSG',data)
+
+    def test_load_by_dma_portions(self):
+        # DOOM.ELF 1.4.5 читает сохранение кусками по 8 КБ: каждый — одной порцией DMA, прямо из
+        # страницы, куда его положил драйвер. Хвост короче кадра — прежним ответом 74.
+        for size in (961,8192,13977,17000):
+            with self.subTest(size=size):
+                data=bytes((i*31+i//256+9)&255 for i in range(size))
+                disk,esp=self.big_save(data);m=Machine(disk,esp);m.run();self.assertTrue(esp.done)
+                esp=FastEsp(cached=True);name='D1SAVE0.DSG'
+                parts=[data[a:a+8192] for a in range(0,size,8192)]
+                esp.plan=[(0xE5,fs(0,name),('stat',size))]
+                esp.plan+=[(0xE5,fs(1,name,offset=i*8192,length=len(p)),('data',p)) for i,p in enumerate(parts)]
+                esp.plan+=[(0xE4,struct.pack('<IH',0,512),('wad',WAD[:512])),(0xE5,fs(1,name,length=24),('data',data[:24]))]
+                m=FastMachine(disk,esp);esp.machine=m;m.run()
+                self.assertTrue(esp.done);self.assertEqual(m.writes,0);self.assertEqual(m.page3,0x20)
+                self.assertEqual(esp.forms,['portion']*(sum(len(p)>960 for p in parts)+1))
+
+    def test_long_read_refused_without_portions(self):
+        # Прошивка порций команде 71 не берёт: длинный кусок — отказ #10 без данных, короткий читается.
+        data=bytes((i*7+1)&255 for i in range(5000))
+        disk,esp=self.big_save(data);m=Machine(disk,esp);m.run();self.assertTrue(esp.done)
+        esp=FastEsp(cached=True);name='D1SAVE0.DSG'
+        esp.plan=[(0xE5,fs(1,name,length=5000),('status',0x10)),(0xE5,fs(1,name,length=960),('data',data[:960]))]
+        m=Machine(disk,esp);esp.machine=m;m.run()
+        self.assertTrue(esp.done);self.assertEqual(m.page3,0x20)
+
+    def test_long_read_card_failure(self):
+        data=bytes((i*5+3)&255 for i in range(6000))
+        disk,esp=self.big_save(data);m=Machine(disk,esp);m.run();self.assertTrue(esp.done)
+        esp=FastEsp(cached=True);name='D1SAVE0.DSG'
+        esp.plan=[(0xE5,fs(1,name,length=6000),('error',None)),(0xE5,fs(0,name),('stat',6000))]
+        m=FastMachine(disk,esp);esp.machine=m
+        marker=data[2048:2560]
+        m.read_error_lba=next(lba for lba,b in disk.blocks.items() if bytes(b)==marker);m.read_error_stage=12
+        m.run();self.assertTrue(esp.done);self.assertEqual(m.page3,0x20)
+
+    def test_big_block_piece_lost_in_the_middle(self):
+        # Из восьми порций, посланных подряд, третья не дошла: остальные отброшены, недостающее
+        # запрошено заново с нужного места, файл верный.
+        class Lossy(Esp):
+            lost=False;requests76=0
+            def __call__(self,c,p):
+                out=super().__call__(c,p)
+                if c==0x76:
+                    self.requests76+=1
+                    if not self.lost:
+                        self.lost=True;one=len(frame(0xF6,bytes(7+PIECE)))
+                        out=out[:2*one]+out[3*one:]
+                return out
+        data=bytes((i*13+7)&255 for i in range(3000))
+        disk,esp=self.big_save(data,Lossy);m=Machine(disk,esp);m.step_limit=400000;m.run()
+        self.assertTrue(esp.done and esp.lost);self.assertEqual(esp.requests76,3)
+        self.read_back(disk,'D1SAVE0.DSG',data)
+
+    def test_big_block_card_failure_is_reported(self):
+        data=bytes(i&255 for i in range(5000))
+        disk,esp=self.big_save(data,write='error');m=Machine(disk,esp);m.fail_writes=True;m.run()
+        self.assertTrue(esp.done);self.assertEqual(m.page3,0x20)
 
     def test_repeated_write_event_refused(self):
         class ReplayedEsp(Esp):
@@ -605,6 +908,179 @@ class LauncherTest(unittest.TestCase):
                 self.assertEqual(m.memory[m.symbols['FastEnabled']],1)
                 count=int.from_bytes(m.memory[m.symbols['FastCount']:m.symbols['FastCount']+2],'little')
                 self.assertEqual(count,1 if stride==1 else (len(data)+512*spc-1)//(512*spc))
+
+    def test_wad_portions_by_dma(self):
+        # DOOM.ELF 1.4 разрешил порции DMA команде 71: кусок с границы сектора уходит одной передачей
+        # до 8192 байт, секторы карты читаются прямо в буфер порции — ровно столько, сколько нужно.
+        data=bytes((i*17+i//512*5)&255 for i in range(300*1024+333))
+        tail=(len(data)//512-9)*512
+        for spc,stride in ((1,1),(8,3)):
+            with self.subTest(spc=spc,stride=stride),patch(__name__+'.WAD',data):
+                disk,_=disk_image(spc=spc,wad_stride=stride);esp=FastEsp(cached=True)
+                pieces=[(0,512),(8192,8192),(4096,4096),(65536+512,8192),(tail,len(data)-tail),(1024,1016),
+                        (17,1016),(len(data)-1016,1016),(16384,8192)]
+                esp.plan=[(0xE4,struct.pack('<IH',at,n),('wad',data[at:at+n])) for at,n in pieces]
+                m=FastMachine(disk,esp);esp.machine=m;m.run()
+                self.assertTrue(esp.done);self.assertEqual(m.writes,0)
+                self.assertEqual(m.memory[m.symbols['FastEnabled']],1)
+                # не с границы сектора — кадром (по карте секторов порция читается целыми секторами)
+                self.assertEqual(esp.forms,['portion']*6+['frame']*2+['portion'])
+                self.assertEqual(m.memory[m.symbols['RawMode']],1)
+                # в окне #C000 после работы — снова страница с картой секторов и буфером кадра
+                self.assertEqual(m.page3,0x20)
+                # порция 8192 байта: 16 чтений секторов, по одному на сектор. Последняя — такая же, но
+                # между просьбами мог пройти шаг фонового поиска места (freehint.asm): не больше одного
+                # чтения таблицы FAT, данные порции от него не меняются.
+                self.assertEqual(esp.sectors[1],16)
+                self.assertIn(esp.sectors[-1],(16,17))
+                # хвост файла: 9 целых секторов и неполный десятый
+                self.assertEqual(esp.sectors[4],10)
+
+    def test_wad_portions_through_driver(self):
+        # Файл раздроблен сильнее, чем вмещает карта секторов: читает драйвер (FILEX), и он же
+        # пишет в буфер порции — с любого смещения.
+        data=bytes((i*29+i//256)&255 for i in range(1024*1024))
+        with patch(__name__+'.WAD',data):
+            disk,_=disk_image();esp=FastEsp(cached=True)
+            pieces=[(0,512),(len(data)-8192,8192),(12345,8192),(len(data)-1016,1016)]
+            esp.plan=[(0xE4,struct.pack('<IH',at,n),('wad',data[at:at+n])) for at,n in pieces]
+            m=FastMachine(disk,esp);esp.machine=m;m.step_limit=400000;m.run()
+            self.assertTrue(esp.done);self.assertEqual(m.memory[m.symbols['FastEnabled']],0)
+            self.assertEqual(m.writes,0);self.assertEqual(esp.forms,['portion']*4)
+            self.assertEqual(m.page3,0x20)
+
+    def test_wad_portions_refused_by_old_elf(self):
+        # DOOM.ELF до 1.4 порции не разрешал: прошивка их не берёт, загрузчик подождал секунду и
+        # перешёл на кадры. Длинный кусок кадром не уходит — ответ с длиной 0.
+        data=bytes((i*7+3)&255 for i in range(40000))
+        with patch(__name__+'.WAD',data):
+            disk,_=disk_image();esp=FastEsp(cached=True)
+            esp.plan=[(0xE4,struct.pack('<IH',0,512),('wad',data[:512])),
+                      (0xE4,struct.pack('<IH',512,1016),('wad',data[512:1528])),
+                      (0xE4,struct.pack('<IH',8192,8192),('wad',b'')),
+                      (0xE4,struct.pack('<IH',8192,1016),('wad',data[8192:9208]))]
+            m=Machine(disk,esp);esp.machine=m;m.run()
+            self.assertTrue(esp.done);self.assertEqual(esp.forms,['frame']*4)
+            self.assertEqual(m.memory[m.symbols['RawMode']],2)
+
+    def test_wad_portion_xor_covers_every_byte(self):
+        # Сумма порции — XOR всех байт данных: считаем её по настоящему коду RawXor на разных длинах.
+        disk,_=disk_image();m=FastMachine(disk,Esp(cached=True))
+        z=m.machine
+        for n in (1,7,8,9,255,256,511,512,1016,2047,2048,2056,4096,8191,8192):
+            block=bytes((i*113+n)&255 for i in range(n))
+            z.set_memory_block(0xC000,block+b'\xee'*8)
+            z.sp=0xBF00;z.set_memory_block(0xBF00,struct.pack('<H',m.symbols['Halt']))
+            z.pc=m.symbols['RawXor'];z.hl=0xC000;z.bc=n
+            for _ in range(100):
+                z.ticks_to_stop=1000000;events=z.run()
+                if events&2:break
+            self.assertEqual(z.pc,m.symbols['Halt'],n)
+            self.assertEqual(z.a,xor8(block),n);self.assertEqual(z.hl,0xC000+n,n)
+
+    def busy_card(self,free,clusters=976500,hint=None,spc=8):
+        # Карта 32 ГБ (7629 секторов FAT), где заняты начало таблицы и всё от точки, с которой
+        # драйвер ищет место (15/16 тома). free — секторы FAT, где есть свободное: {номер: сколько}.
+        disk,_=disk_image(spc=spc,wad_stride=1,clusters=clusters)
+        base=disk.start+disk.reserved;cold=(clusters-clusters//16)//128
+        busy=struct.pack('<128I',*([0x0FFFFFFF]*128))
+        for s in list(range(20,700))+list(range(cold-1,disk.fat_sectors)):
+            n=free.get(s,0)
+            data=busy if not n else struct.pack('<128I',*([0x0FFFFFFF]*(128-n)+[0]*n))
+            for copy in range(disk.fats):disk.write(base+copy*disk.fat_sectors+s,data)
+        for s in range(20):                     # файлы стенда — здесь; свободное помечаем занятым
+            row=list(struct.unpack('<128I',disk.read(base+s)))
+            for copy in range(disk.fats):disk.write(base+copy*disk.fat_sectors+s,struct.pack('<128I',*[v or 0x0FFFFFFF for v in row]))
+        info=bytearray(disk.read(disk.start+1));struct.pack_into('<II',info,488,1000,hint or 5)
+        disk.write(disk.start+1,bytes(info))
+        return disk,cold
+
+    def save_config(self,disk,wait=True):
+        # Как игра при выходе из Options: TEMP.CFG создать, записать, sync, поставить на место.
+        # wait — сначала дать фоновому поиску места (freehint.asm) кончиться: игра тем временем
+        # загружается, загрузчик шлёт клавиши.
+        text=bytes(65+i%26 for i in range(1401))
+        class Game(FastEsp):
+            held=False;keys_at_start=0
+            def next_request(self):
+                if wait and self.seq==1:
+                    self.held=True;self.keys_at_start=self.keys;return b''
+                return self.go()
+            def go(self):
+                self.held=False;marks.append(m.reads)
+                return FastEsp.next_request(self)
+            def __call__(self,c,p):
+                out=super().__call__(c,p)
+                if c==0x75 and self.held and not m.memory[m.symbols['FhActive']]:
+                    self.keys_during=self.keys-self.keys_at_start;out+=self.go()
+                return out
+        esp=Game(cached=True);marks=[]
+        esp.plan=[(0xE4,struct.pack('<IH',0,512),('wad',WAD[:512])),(0xE5,fs(2,'TEMP.CFG'),('ok',None))]
+        esp.plan+=[(0xE5,fs(3,'TEMP.CFG',offset=a,data=text[a:a+960]),('ok',None)) for a in (0,960)]
+        esp.plan+=[(0xE5,fs(6,'TEMP.CFG'),('ok',None)),(0xE5,fs(4,'TEMP.CFG',other='DEFAULT.CFG'),('ok',None)),
+                   (0xE4,struct.pack('<IH',1024,512),('wad',WAD[1024:1536]))]
+        m=FastMachine(disk,esp);esp.machine=m;m.step_limit=400000
+        m.run();self.assertTrue(esp.done);self.assertEqual(m.page3,0x20)
+        hint=m.symbols['FREE_HINT']
+        return m,esp,[b-a for a,b in zip(marks,marks[1:])],int.from_bytes(m.memory[hint:hint+4],'little')
+
+    def test_free_space_found_in_background(self):
+        # Плата 27.12.2026: конец тома занят — первая запись настроек искала место дольше 10 секунд
+        # («EVO FILE OPERATION TIMEOUT»). Теперь место находится, пока игра загружается, и операция
+        # читает единицы секторов, где бы свободное место ни лежало.
+        for name,free,where,spc in (('середина тома',{},700,8),('конец тома',{7500:128},7500,8),
+                                    ('мало в одном секторе',{7300:3,7400:20},7400,8),
+                                    ('кластер 32 КБ: хватает двух',{7300:1,7400:2},7400,64)):
+            with self.subTest(name):
+                disk,cold=self.busy_card(free,spc=spc)
+                m,esp,reads,hint=self.save_config(disk)
+                self.assertLess(max(reads[1:]),40,reads)
+                self.assertEqual(hint//128,where)
+                self.assertGreater(esp.keys_during,3)       # клавиши всё это время опрашивались
+
+    def test_free_space_search_does_not_delay_the_start(self):
+        # 1.4.1 искала место до запуска DOOM.ELF: на карте автора — 15 секунд при каждом старте.
+        # До запуска игры — ни одного чтения таблицы FAT сверх прежних, первый кусок WAD — сразу.
+        counts=[]
+        for free in ({700:128},{}):
+            disk,cold=self.busy_card(free)
+            esp=FastEsp(cached=True);esp.plan=[(0xE4,struct.pack('<IH',0,512),('wad',WAD[:512]))]
+            m=FastMachine(disk,esp);esp.machine=m;m.run()
+            self.assertTrue(esp.done);counts.append(m.reads)
+        self.assertLess(max(counts),60,counts);self.assertLess(abs(counts[0]-counts[1]),3,counts)
+
+    def test_save_before_the_search_is_over(self):
+        # Запись пришла, пока поиск ещё идёт: она выполняется (место ищет драйвер), а поиск кончается —
+        # подсказка драйвера уже верна.
+        disk,cold=self.busy_card({})
+        m,esp,reads,hint=self.save_config(disk,wait=False)
+        self.assertEqual(m.memory[m.symbols['FhActive']],0)
+        self.assertGreater(max(reads),500);self.assertLess(max(reads[3:]),40,reads)
+
+    def test_free_space_hint_of_the_driver_is_kept(self):
+        # Подсказка с карты указывает на свободное место: один прочитанный сектор FAT, без обхода.
+        disk,cold=self.busy_card({},hint=128*3000+7)
+        m,esp,reads,hint=self.save_config(disk)
+        self.assertEqual(hint//128,3000);self.assertLess(max(reads),40,reads)
+
+    def test_free_space_full_card(self):
+        # Места нет нигде: таблица обойдена один раз, подсказка не тронута, игра работает.
+        disk,_=disk_image(spc=8,wad_stride=1,clusters=66000)
+        base=disk.start+disk.reserved
+        for s in range(disk.fat_sectors):
+            row=struct.unpack('<128I',disk.read(base+s))
+            for copy in range(disk.fats):disk.write(base+copy*disk.fat_sectors+s,struct.pack('<128I',*[v or 0x0FFFFFFF for v in row]))
+        class Game(FastEsp):
+            def __call__(self,c,p):
+                out=super().__call__(c,p)
+                if c==0x75 and not m.memory[m.symbols['FhActive']] and self.plan:out+=FastEsp.next_request(self)
+                return out
+            def next_request(self):return b'' if self.plan and self.seq==1 else super().next_request()
+        esp=Game(cached=True)
+        esp.plan=[(0xE4,struct.pack('<IH',0,512),('wad',WAD[:512])),(0xE4,struct.pack('<IH',512,512),('wad',WAD[512:1024]))]
+        m=FastMachine(disk,esp);esp.machine=m;m.step_limit=400000;m.run()
+        self.assertTrue(esp.done);self.assertEqual(m.writes,0)
+        self.assertGreater(m.reads,disk.fat_sectors-2);self.assertLess(m.reads,disk.fat_sectors+80)
 
     def test_fast_map_overflow_uses_driver(self):
         data=bytes(range(256))*4096
@@ -859,7 +1335,7 @@ class LauncherTest(unittest.TestCase):
         fills=[x for x in map(dl_fill,ft.dls) if x is not None]
         self.assertEqual(fills,sorted(fills))
         data,started=ft.marked
-        self.assertFalse(started)                                      # метка — до запуска DOOM.ELF
+        self.assertTrue(started)                                       # метка — после проверки USB, до 70
         self.assertEqual(data[:4],b'VDLP')
         self.assertEqual(struct.unpack('<H',data[4:6])[0],final)
         self.assertEqual(fills[-1],131+final)
@@ -879,23 +1355,25 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(disk.contents('D1SAVE0.DSG',folder),SAVE)
         return m
     def menu_lines(self,m):
-        # листы FT812 с меню: пункты шрифтом 27 (каждый с тенью — дважды), подсказка шрифтом 26
-        return [dl for dl in m.ft.dls if any(t[:1].isdigit() for t in dl_text(dl,27))]
+        # листы FT812 с меню: пункты шрифтом 30 (каждый с тенью — дважды), подсказка шрифтом 27
+        return [dl for dl in m.ft.dls if 'CHOOSEGAME' in dl_text(dl,27)]
     def test_wad_menu_digit(self):
         m=self.run_menu(['DOOM2.WAD'],'DOOM2.WAD',keys=bytes([0x1E,0xF0,0x1E]))       # «2»
         menus=self.menu_lines(m);self.assertTrue(menus)
-        self.assertEqual(dl_text(menus[0],27),['1DOOMSHAREWARE']*2+['2DOOMII']*2)
-        self.assertEqual(dl_text(menus[0],26),['Choosethegame:numberorarrows,Entertostart']*2)
+        self.assertEqual(dl_text(menus[0],30),['1DOOMSHAREWARE']*2+['2DOOMII']*2)
+        self.assertEqual(dl_text(menus[0],27),['CHOOSEGAME']*2+['PressanumberorusearrowsandEnter']*2)
+        self.assert_centered(m,menus[0],[345,387])
         last=m.ft.dls[-1]                                             # после меню — обычный экран
         self.assertEqual(dl_text(last,27),['StartingDOOM']*2);self.assertEqual(dl_text(last,26),['DOOM2.WAD']*2)
     def test_wad_menu_arrows(self):
         down=bytes([0xE0,0x72,0xE0,0xF0,0x72]);up=bytes([0xE0,0x75,0xE0,0xF0,0x75])
         m=self.run_menu(['DOOM2.WAD','DOOM.WAD'],'DOOM1.WAD',keys=down+down+up+bytes([0x5A,0xF0,0x5A]))
         menus=self.menu_lines(m)
-        self.assertEqual(dl_text(menus[0],27),['1DOOM']*2+['2DOOMSHAREWARE']*2+['3DOOMII']*2)
+        self.assertEqual(dl_text(menus[0],30),['1DOOM']*2+['2DOOMSHAREWARE']*2+['3DOOMII']*2)
+        self.assert_centered(m,menus[0],[324,366,408])
         # выделенный пункт — цветом процентов (#FF9A3C), остальные — цветом этапа; в первом кадре — первый
-        first=menus[0];at=[i for i,w in enumerate(first) if w==0x0500001B];colors=[first[at[k]-2] for k in (1,3,5)]
-        self.assertEqual(colors,[0x04FF9A3C,0x04E0D2C0,0x04E0D2C0])
+        first=menus[0];at=[i for i,w in enumerate(first) if w==0x0500001E];colors=[first[at[k]-2] for k in (1,3,5)]
+        self.assertEqual(colors,[0x04FF9A3C,0x04FFF6ED,0x04FFF6ED])
     def test_wad_menu_joystick(self):
         self.run_menu(['DOOM2.WAD'],'DOOM2.WAD',joy=[0,0x04,0,0x10,0])     # вниз, огонь
     def test_wad_menu_wraps_and_ignores_missing_number(self):

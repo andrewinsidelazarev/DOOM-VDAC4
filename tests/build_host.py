@@ -20,7 +20,7 @@ def main():
         opts='/DVDAC4 '
         if os.environ.get('VD_GPU_VERIFY'):opts+=' /DVD_GPU_VERIFY '
         if 'third_party' in str(source) or source.name=='config_probe.c':opts+=f'/FI"{ROOT}/include/compat.h"'
-        if source.name=='app.c':opts+=' /Dmain=vd_app_main'
+        if source.name=='app.c':opts+=' /Dmain=vd_app_main /DFS_WAIT=3000'
         lines.append(f'"{clang}" --target=i686-pc-windows-msvc /nologo /c /O2 /std:c11 /D_CRT_SECURE_NO_WARNINGS /DNORMALUNIX /DLINUX /I"{ROOT}/tests/stubs" /I"{ROOT}/include" /I"{ROOT}/third_party/doomgeneric/doomgeneric" /I"{ROOT}/firmware/bl616/copro" /clang:-Wno-incompatible-pointer-types /clang:-Wno-int-conversion /clang:-Wno-pointer-sign /clang:-fwrapv {opts} "{source}" /Fo"{obj}" || exit /b 1')
     lines.append(f'"{clang}" --target=i686-pc-windows-msvc '+ ' '.join(f'"{p}"' for p in objs)+f' /Fe"{OUT}/host.exe" /link advapi32.lib shell32.lib user32.lib || exit /b 1')
     script=OUT/'build.bat';script.write_text('\n'.join(lines)+'\n')

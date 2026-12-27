@@ -5,7 +5,7 @@ set(NAMES dummy am_map doomdef doomstat dstrings d_event d_items d_iwad d_loop d
     p_enemy p_floor p_inter p_lights p_map p_maputl p_mobj p_plats p_pspr p_saveg p_setup p_sight
     p_spec p_switch p_telept p_tick p_user r_bsp r_data r_draw r_main r_plane r_segs r_sky r_things
     sha1 sounds statdump st_lib st_stuff s_sound tables v_video wi_stuff w_checksum w_file w_main w_wad z_zone)
-set(SOURCES app.c compat.c system.c wad.c video.c sound.c gpu.c loader.c loader_dl.c)
+set(SOURCES app.c compat.c system.c wad.c wadcache.c video.c sound.c gpu.c loader.c loader_dl.c)
 foreach(name ${NAMES})
     list(APPEND SOURCES "${DOOM}/${name}.c")
 endforeach()
