@@ -10,6 +10,10 @@
 Evo передаёт данные с SD-карты и ввод с клавиатуры, мыши и джойстика. ESP32 может читать WAD
 напрямую с флешки USB OTG. DOOM.ELF — обычное приложение для прошивки ESP VDAC4.
 
+[DOOM на ZX Evolution — установка, управление и загрузка WAD с USB](https://zx-evolution.com/our-products/doom-vdac4/)
+
+[DOOM on ZX Evolution — setup guide, controls and screenshots](https://zx-evolution.com/en/our-products-en/doom-vdac4-en/)
+
 ## Возможности
 
 - DOOM shareware, DOOM / Ultimate DOOM и DOOM II — нужен только свой WAD-файл.
